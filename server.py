@@ -611,7 +611,8 @@ async def main():
         await server.run(read_stream, write_stream, init)
 
 
-if __name__ == "__main__":
+def run():
+    """Console-script entry point (see pyproject [project.scripts])."""
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
@@ -621,3 +622,7 @@ if __name__ == "__main__":
         with open(err_path, "a", encoding="utf-8") as f:
             f.write(f"{time.ctime()}: {e}\n")
         raise
+
+
+if __name__ == "__main__":
+    run()
