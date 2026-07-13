@@ -1,0 +1,7 @@
+# Normalize line endings. Shell scripts must stay LF so they run on Unix;
+# Windows batch files stay CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.gguf binary
+*.npy binary
+*.db binary

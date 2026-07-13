@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Environment / secrets
+.env
+.env.local
+
+# Reference only: the monolith server we slim the MCP entrypoint FROM. Not shipped.
+server_reference.py
+
+# Local test / scratch scripts
+_smoke*.py
+_verify*.py
+_scratch*
+
+# Model weights - downloaded separately (see README)
+models/*
+!models/.gitkeep
+!models/README.md
+*.gguf
+
+# Databases + derived caches - users build their own from their docs
+data/*
+!data/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.npy
+*.pkl
+embed_cache/
+memory_autosave.json
+knowledge_graph.jsonl
+
+# Logs / OS cruft
+*.log
+.DS_Store
+Thumbs.db

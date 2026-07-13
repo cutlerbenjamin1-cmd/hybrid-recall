@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "hybrid-recall": {
+      "command": "python",
+      "args": ["/absolute/path/to/hybrid-recall/server.py"],
+      "env": {
+        "EMBED_SERVER_URL": "http://127.0.0.1:8000/v1/embeddings",
+        "MEMORY_SERVICE_PORT": "8767"
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+"""
+Shared configuration for RAG retrieval tools.
+
+Anti-magnet configuration prevents generic LLM/prompt docs from dominating
+unrelated queries in semantic search. These docs have high-frequency terms
+that match almost any query.
+"""
+
+import os
+import re
+
+# =============================================================================
+# Service endpoints (single source of truth; override via env / .env)
+#
+# Both are OpenAI-compatible HTTP services:
+#   EMBED_SERVER_URL - embedding server (llama-server w/ Qwen3-Embedding-4B, 2560-d)
+#   RERANKER_URL     - reranker (BGE cross-encoder). Only hit when a caller opts
+#                      into reranking; a reranker is NOT required to run.
+# Defaults are localhost so the whole stack runs on one machine out of the box.
+# =============================================================================
+EMBED_SERVER_URL = os.environ.get("EMBED_SERVER_URL", "http://127.0.0.1:8000/v1/embeddings")
+RERANKER_URL = os.environ.get("RERANKER_URL", "http://127.0.0.1:8001/v1/rerank")
+
+# RRF fusion constant for hybrid search
+RRF_K = 60
+
+# Anti-magnet configuration - prevents generic LLM/prompt docs from dominating unrelated queries
+MAGNET_PATH_PATTERNS = [
+    "prompt-engineering",
+    "prompts/",
+    "llm/",
+    "cheatsheets/",
+    "tool-calling",
+    "json-schema",
+    "agent-architectures",
+]
+
+# Only allow magnet paths if query contains these explicit triggers
+MAGNET_ALLOW_TRIGGERS = {
+    "prompt", "prompting", "system prompt", "tool calling", "tool use",
+    "json schema", "function calling", "claude", "qwen", "gpt", "llm",
+    "mcp", "anthropic", "openai", "agent", "rag", "embedding",
+    "transformer", "inference", "context window", "token",
+}
+
+# RRF penalty multiplier for magnet sources when triggers absent
+MAGNET_PENALTY = 0.1  # 90% score reduction
+
+# Semantic search threshold (consistent across retrieve() and docs_hybrid)
+SEMANTIC_THRESHOLD = 0.5  # Industry standard minimum similarity
+
+# Lexical gate: if FTS5 returns fewer than this, boost semantic threshold
+LEXICAL_GATE_MIN_RESULTS = 2
+LEXICAL_GATE_BOOSTED_THRESHOLD = 0.6  # Higher bar when no lexical anchor
+
+
+def query_has_magnet_triggers(query: str) -> bool:
+    """Check if query contains LLM/prompt-related terms that justify magnet docs.
+
+    Word-boundary match: plain substring matching let 'storage', 'paragraph',
+    'average' and 'dragon' all trip the 'rag' trigger and allow magnet docs
+    on unrelated queries.
+    """
+    query_lower = query.lower()
+    return any(
+        re.search(rf"\b{re.escape(trigger)}\b", query_lower)
+        for trigger in MAGNET_ALLOW_TRIGGERS
+    )
+
+
+def is_magnet_path(path: str) -> bool:
+    """Check if path matches known magnet patterns."""
+    if not path:
+        return False
+    path_lower = path.lower()
+    return any(pattern in path_lower for pattern in MAGNET_PATH_PATTERNS)
