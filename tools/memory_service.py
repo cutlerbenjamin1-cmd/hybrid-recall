@@ -13,7 +13,7 @@ import sys
 import argparse
 import numpy as np
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 
 __version__ = "0.9.1"
@@ -99,6 +99,7 @@ from tools.memory.qwen_client import (
     embed_long_batch_async as _embed_long_batch_async,
     EMBED_DIM,
 )
+from tools.memory.hybrid_index import HybridIndex
 
 # Optional FAISS import for vector indexing
 try:
@@ -335,6 +336,40 @@ def _consume_index_rebuild() -> None:
         count = idx.build_from_memory(_MEMORY)
         _log_info("INDEX", "Rebuilt HNSW index after deletion threshold",
                   vectors=count, duration_ms=f"{(time.time() - start)*1000:.1f}")
+
+
+# Exact dense + BM25 index used by search_text/search_keys/search_vectors/search_hybrid.
+_HYBRID = HybridIndex(EMBED_DIM)
+
+
+def _hybrid_synced() -> HybridIndex:
+    """Sync the hybrid index with _MEMORY before a read. Must hold _LOCK."""
+    changed = _HYBRID.sync(_MEMORY)
+    if changed > 100:
+        _log_info("INDEX", "Hybrid index resynced", changed=changed, rows=len(_HYBRID))
+    return _HYBRID
+
+
+def _record_filter(tags: Any, prefix: Any, exclude_trash: Any) -> Optional[Callable[[str], bool]]:
+    """Key predicate for tag/prefix/trash filters, or None when nothing is filtered. Must hold _LOCK."""
+    prefix = prefix if isinstance(prefix, str) else ""
+    tag_set = {t.lower() for t in tags if isinstance(t, str) and t} if isinstance(tags, list) else set()
+    exclude_trash = bool(exclude_trash) and not prefix.startswith("trash:")
+    if not (tag_set or prefix or exclude_trash):
+        return None
+
+    def pred(key: str) -> bool:
+        if prefix and not key.startswith(prefix):
+            return False
+        if exclude_trash and key.startswith("trash:"):
+            return False
+        if tag_set:
+            meta = (_MEMORY.get(key) or {}).get("meta") or {}
+            if not tag_set <= {str(t).lower() for t in meta.get("tags") or []}:
+                return False
+        return True
+
+    return pred
 
 
 # ============================================================
@@ -917,6 +952,11 @@ async def load_from_autosave() -> bool:
         async with _LOCK:
             success = _load_all_unlocked(data)
             DIRTY_OPS = 0  # Just loaded, nothing dirty yet
+            if success:
+                hybrid_start = time.time()
+                rows = _HYBRID.sync(_MEMORY)
+                _log_info("STARTUP", f"Built hybrid index with {rows} rows",
+                          duration_ms=f"{(time.time() - hybrid_start)*1000:.1f}")
 
         if success:
             _log_info("STARTUP", f"Restored {len(data)} keys from autosave",
@@ -1086,7 +1126,7 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
             # stalls every other request, and the sync variant would freeze
             # the whole event loop.
             query_arr: Optional[np.ndarray] = None
-            if method in ("search_text", "search_keys", "find_similar_thoughts"):
+            if method in ("search_text", "search_keys", "search_hybrid", "find_similar_thoughts"):
                 _q = params.get("query", "")
                 if isinstance(_q, str) and _q.strip():
                     query_arr = np.asarray(await _embed_long_text_async(_q), dtype=np.float32)
@@ -1121,38 +1161,36 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                 elif method == "list_with_previews":
                     # Efficient list operation - returns keys with preview/meta in single call
                     # Avoids N+1 queries from client doing keys() then get_record() per key
-                    prefix = params.get("prefix", "")
-                    limit = int(params.get("limit", 100))
-                    limit = max(1, min(limit, 1000))  # Clamp to reasonable range
-                    preview_chars = int(params.get("preview_chars", 200))
-                    preview_chars = max(0, min(preview_chars, 1000))
-                    sort_by = params.get("sort_by", "")  # "date" or "key", empty = no sort
+                    prefix = params.get("prefix", "") or ""
+                    limit = max(1, min(int(params.get("limit", 100)), MAX_KEYS))
+                    preview_chars = max(0, min(int(params.get("preview_chars", 200)), 1000))
+                    sort_by = params.get("sort_by", "")  # "date" or "key", empty = insertion order
+                    pred = _record_filter(params.get("tags"), prefix, params.get("exclude_trash", False))
 
                     items = []
                     for key, rec in _MEMORY.items():
-                        if prefix and not key.startswith(prefix):
-                            continue
                         if not isinstance(rec, dict) or "embedding" not in rec:
                             continue
+                        if pred is not None and not pred(key):
+                            continue
                         text = rec.get("text", "") or ""
-                        meta = rec.get("meta", {}) or {}
                         items.append({
                             "key": key,
                             "preview": text[:preview_chars] if preview_chars > 0 else "",
-                            "meta": meta,
+                            "meta": rec.get("meta", {}) or {},
                         })
 
-                    # Apply sorting before limit (so we get the right items)
+                    # Filter and sort before the limit so the right items survive it
                     if sort_by == "date":
                         items.sort(key=lambda x: x["meta"].get("created_at", 0), reverse=True)
                     elif sort_by == "key":
                         items.sort(key=lambda x: x["key"])
 
-                    truncated = len(items) > limit
+                    total = len(items)
                     items = items[:limit]
 
-                    response["result"] = {"items": items, "truncated": truncated}
-                    _log_debug("REQUEST", "list_with_previews", prefix=prefix[:20] if prefix else "", count=len(items), sort_by=sort_by)
+                    response["result"] = {"items": items, "truncated": total > limit, "total": total, "filtered": True}
+                    _log_debug("REQUEST", "list_with_previews", prefix=prefix[:20], count=len(items), total=total, sort_by=sort_by)
 
                 elif method == "dump_all":
                     response["result"] = _dump_all_unlocked()
@@ -1160,54 +1198,24 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
                 elif method == "search_vectors":
                     query_vec = params.get("query_vec") or []
-                    top_k = int(params.get("top_k", 5))
-                    top_k = max(0, min(top_k, 10000))
-
-                    # Normalize query vector once for fast dot-product similarity
-                    query_arr = np.asarray(query_vec, dtype=np.float64)
-                    query_mag = np.linalg.norm(query_arr)
-                    if query_mag > 0:
-                        query_arr = query_arr / query_mag
-
-                    # Use HNSW index for large datasets (100x+ speedup)
-                    if _should_use_index():
-                        idx = _get_vector_index()
-                        if idx is not None and idx.size > 0:
-                            scores = idx.search(query_arr, top_k)
-                            response["result"] = scores
-                            _log_debug("REQUEST", "search_vectors [INDEXED]", top_k=top_k, results=len(scores))
-                        else:
-                            # Fall back to linear scan if index empty
-                            scores = []
-                            for key, rec in _MEMORY.items():
-                                if not isinstance(rec, dict) or "embedding" not in rec:
-                                    continue
-                                sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                                scores.append((key, sim))
-                            scores.sort(key=lambda x: x[1], reverse=True)
-                            response["result"] = scores[:top_k]
-                            _log_debug("REQUEST", "search_vectors [LINEAR]", top_k=top_k, results=len(scores[:top_k]))
+                    top_k = max(0, min(int(params.get("top_k", 5)), 10000))
+                    idx = _hybrid_synced()
+                    if len(query_vec) != idx.dim:
+                        response["error"] = _make_resource_error(
+                            "validation",
+                            f"query_vec must have {idx.dim} dimensions, got {len(query_vec)}"
+                        )
                     else:
-                        # Linear scan for small datasets (index overhead not worth it)
-                        scores = []
-                        for key, rec in _MEMORY.items():
-                            if not isinstance(rec, dict) or "embedding" not in rec:
-                                continue
-                            sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                            scores.append((key, sim))
-                        scores.sort(key=lambda x: x[1], reverse=True)
-                        response["result"] = scores[:top_k]
-                        _log_debug("REQUEST", "search_vectors [LINEAR]", top_k=top_k, results=len(scores[:top_k]))
+                        scores = idx.search_dense(np.asarray(query_vec, dtype=np.float32), top_k)
+                        response["result"] = scores
+                        _log_debug("REQUEST", "search_vectors", top_k=top_k, results=len(scores))
 
                 elif method == "search_text":
                     # Text-based semantic search - embeds query then searches
                     query = params.get("query", "")
-                    top_k = int(params.get("top_k", 5))
-                    top_k = max(0, min(top_k, 10000))
-                    # Threshold filtering - filter results server-side to reduce data transfer
+                    top_k = max(0, min(int(params.get("top_k", 5)), 10000))
                     threshold = float(params.get("threshold", 0.0))
-                    # Key prefix filtering - filter by user/profile to prevent cross-profile bleed
-                    key_prefix = params.get("key_prefix", "")
+                    key_prefix = params.get("key_prefix", "") or ""
 
                     if not query or not query.strip():
                         response["error"] = _make_resource_error(
@@ -1215,82 +1223,26 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                             "query must be a non-empty string"
                         )
                     else:
-                        # query_arr was pre-embedded before the lock was taken
-
-                        # Use HNSW index for large datasets (100x+ speedup)
-                        if _should_use_index():
-                            idx = _get_vector_index()
-                            if idx is not None and idx.size > 0:
-                                # Get candidates from index (fetch extra to allow for threshold filtering)
-                                index_results = idx.search(query_arr, top_k * 2)
-
-                                # Build full results with text/meta from memory
-                                scores = []
-                                for key, sim in index_results:
-                                    if sim >= threshold:
-                                        # Filter by key prefix if specified
-                                        if key_prefix and not key.startswith(key_prefix):
-                                            continue
-                                        rec = _MEMORY.get(key)
-                                        if rec:
-                                            scores.append({
-                                                "key": key,
-                                                "similarity": sim,
-                                                "text": rec.get("text", ""),
-                                                "meta": rec.get("meta", {})
-                                            })
-                                scores = scores[:top_k]
-                                response["result"] = {"items": scores}
-                                _log_debug("REQUEST", "search_text [INDEXED]", query=query[:50], top_k=top_k, threshold=threshold, results=len(scores))
-                            else:
-                                # Fall back to linear scan
-                                scores = []
-                                for key, rec in _MEMORY.items():
-                                    if not isinstance(rec, dict) or "embedding" not in rec:
-                                        continue
-                                    # Filter by key prefix if specified
-                                    if key_prefix and not key.startswith(key_prefix):
-                                        continue
-                                    sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                                    if sim >= threshold:
-                                        scores.append({
-                                            "key": key,
-                                            "similarity": sim,
-                                            "text": rec.get("text", ""),
-                                            "meta": rec.get("meta", {})
-                                        })
-                                scores.sort(key=lambda x: x["similarity"], reverse=True)
-                                response["result"] = {"items": scores[:top_k]}
-                                _log_debug("REQUEST", "search_text [LINEAR]", query=query[:50], top_k=top_k, threshold=threshold, results=len(scores[:top_k]))
-                        else:
-                            # Linear scan for small datasets
-                            scores = []
-                            for key, rec in _MEMORY.items():
-                                if not isinstance(rec, dict) or "embedding" not in rec:
-                                    continue
-                                # Filter by key prefix if specified
-                                if key_prefix and not key.startswith(key_prefix):
-                                    continue
-                                sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                                if sim >= threshold:
-                                    scores.append({
-                                        "key": key,
-                                        "similarity": sim,
-                                        "text": rec.get("text", ""),
-                                        "meta": rec.get("meta", {})
-                                    })
-                            scores.sort(key=lambda x: x["similarity"], reverse=True)
-                            response["result"] = {"items": scores[:top_k]}
-                            _log_debug("REQUEST", "search_text [LINEAR]", query=query[:50], top_k=top_k, threshold=threshold, results=len(scores[:top_k]))
+                        idx = _hybrid_synced()
+                        pred = _record_filter(params.get("tags"), key_prefix, params.get("exclude_trash", True))
+                        scores = []
+                        for key, sim in idx.search_dense(query_arr, top_k, idx.mask(pred), threshold):
+                            rec = _MEMORY.get(key) or {}
+                            scores.append({
+                                "key": key,
+                                "similarity": sim,
+                                "text": rec.get("text", ""),
+                                "meta": rec.get("meta", {})
+                            })
+                        response["result"] = {"items": scores}
+                        _log_debug("REQUEST", "search_text", query=query[:50], top_k=top_k, threshold=threshold, results=len(scores))
 
                 elif method == "search_keys":
                     # Prefetch-only search - returns only keys and scores (no text/meta)
-                    # Much faster for prefetch scenarios where you just need to know WHAT matches
                     query = params.get("query", "")
-                    top_k = int(params.get("top_k", 10))
-                    top_k = max(0, min(top_k, 10000))
+                    top_k = max(0, min(int(params.get("top_k", 10)), 10000))
                     threshold = float(params.get("threshold", 0.0))
-                    key_prefix = params.get("key_prefix", "")
+                    key_prefix = params.get("key_prefix", "") or ""
                     include_recency = params.get("include_recency", False)
 
                     if not query or not query.strip():
@@ -1299,64 +1251,40 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                             "query must be a non-empty string"
                         )
                     else:
-                        # query_arr was pre-embedded before the lock was taken
-                        if _should_use_index():
-                            idx = _get_vector_index()
-                            if idx is not None and idx.size > 0:
-                                index_results = idx.search(query_arr, top_k * 2)
-                                scores = []
-                                for key, sim in index_results:
-                                    if sim >= threshold:
-                                        if key_prefix and not key.startswith(key_prefix):
-                                            continue
-                                        item = {"key": key, "score": round(sim, 4)}
-                                        if include_recency:
-                                            rec = _MEMORY.get(key)
-                                            if rec and isinstance(rec, dict):
-                                                meta = rec.get("meta", {})
-                                                created = meta.get("created_at", 0)
-                                                item["recency"] = _format_recency(created)
-                                        scores.append(item)
-                                response["result"] = {"keys": scores[:top_k]}
-                                _log_debug("REQUEST", "search_keys [INDEXED]", results=len(scores[:top_k]))
-                            else:
-                                # Linear fallback
-                                scores = []
-                                for key, rec in _MEMORY.items():
-                                    if not isinstance(rec, dict) or "embedding" not in rec:
-                                        continue
-                                    if key_prefix and not key.startswith(key_prefix):
-                                        continue
-                                    sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                                    if sim >= threshold:
-                                        item = {"key": key, "score": round(sim, 4)}
-                                        if include_recency:
-                                            meta = rec.get("meta", {})
-                                            created = meta.get("created_at", 0)
-                                            item["recency"] = _format_recency(created)
-                                        scores.append(item)
-                                scores.sort(key=lambda x: x["score"], reverse=True)
-                                response["result"] = {"keys": scores[:top_k]}
-                                _log_debug("REQUEST", "search_keys [LINEAR]", results=len(scores[:top_k]))
-                        else:
-                            # Linear scan for small datasets
-                            scores = []
-                            for key, rec in _MEMORY.items():
-                                if not isinstance(rec, dict) or "embedding" not in rec:
-                                    continue
-                                if key_prefix and not key.startswith(key_prefix):
-                                    continue
-                                sim = _cosine_with_normalized(query_arr, rec["embedding"])
-                                if sim >= threshold:
-                                    item = {"key": key, "score": round(sim, 4)}
-                                    if include_recency:
-                                        meta = rec.get("meta", {})
-                                        created = meta.get("created_at", 0)
-                                        item["recency"] = _format_recency(created)
-                                    scores.append(item)
-                            scores.sort(key=lambda x: x["score"], reverse=True)
-                            response["result"] = {"keys": scores[:top_k]}
-                            _log_debug("REQUEST", "search_keys [LINEAR]", results=len(scores[:top_k]))
+                        idx = _hybrid_synced()
+                        pred = _record_filter(params.get("tags"), key_prefix, params.get("exclude_trash", True))
+                        scores = []
+                        for key, sim in idx.search_dense(query_arr, top_k, idx.mask(pred), threshold):
+                            item = {"key": key, "score": round(sim, 4)}
+                            if include_recency:
+                                meta = (_MEMORY.get(key) or {}).get("meta", {}) or {}
+                                item["recency"] = _format_recency(meta.get("created_at", 0))
+                            scores.append(item)
+                        response["result"] = {"keys": scores}
+                        _log_debug("REQUEST", "search_keys", results=len(scores))
+
+                elif method == "search_hybrid":
+                    # Every item carries its true cosine, so similarity thresholds still work for keyword-only hits
+                    query = params.get("query", "")
+                    n_dense = max(1, min(int(params.get("n_dense", 12)), 1000))
+                    n_lex = max(0, min(int(params.get("n_lex", 12)), 1000))
+
+                    if not query or not query.strip():
+                        response["error"] = _make_resource_error(
+                            "validation",
+                            "query must be a non-empty string"
+                        )
+                    else:
+                        idx = _hybrid_synced()
+                        pred = _record_filter(params.get("tags"), params.get("prefix", "") or "",
+                                              params.get("exclude_trash", True))
+                        items = idx.search_hybrid(query_arr, query, n_dense, n_lex, idx.mask(pred))
+                        for item in items:
+                            rec = _MEMORY.get(item["key"]) or {}
+                            item["text"] = rec.get("text", "")
+                            item["meta"] = rec.get("meta", {})
+                        response["result"] = {"items": items}
+                        _log_debug("REQUEST", "search_hybrid", query=query[:50], results=len(items))
 
                 # ==================== WRITE OPERATIONS (ATOMIC) ====================
                 elif method == "set":
@@ -2249,6 +2177,7 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                             "indexed_vectors": index_size,
                             "using_index": _should_use_index(),
                         },
+                        "hybrid_index": _hybrid_synced().stats(),
                         "namespaces": PROFILE_NAMESPACES,
                     }
                     _log_debug("REQUEST", "get_stats")

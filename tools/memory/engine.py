@@ -956,6 +956,35 @@ async def search_keys_async(query: str, top_k: int = 5, threshold: float = 0.0) 
     if resp.get("error"):
         return {"success": False, "error": resp.get("error")}
     result = resp.get("result") or {}
+    items = [
+        {"key": k.get("key", ""), "similarity": float(k.get("score", 0.0)), **({"recency": k["recency"]} if "recency" in k else {})}
+        for k in result.get("keys", []) if isinstance(k, dict)
+    ]
+    return {"success": True, "items": items}
+
+
+async def search_hybrid_async(
+    query: str,
+    n_dense: int = 12,
+    n_lex: int = 12,
+    tags: Optional[List[str]] = None,
+    prefix: str = "",
+    exclude_trash: bool = True,
+) -> Dict[str, Any]:
+    """Dense + BM25 candidate union in RRF order. unsupported=True when the service predates search_hybrid."""
+    payload: Dict[str, Any] = {
+        "query": query, "n_dense": int(n_dense), "n_lex": int(n_lex),
+        "prefix": prefix or "", "exclude_trash": bool(exclude_trash),
+    }
+    if tags:
+        payload["tags"] = list(tags)
+    resp = await _send_request_async("search_hybrid", payload)
+    err = resp.get("error")
+    if err:
+        if isinstance(err, dict) and err.get("type") == "unknown_method":
+            return {"success": False, "unsupported": True, "error": err}
+        return {"success": False, "error": err}
+    result = resp.get("result") or {}
     return {"success": True, "items": result.get("items", [])}
 
 
@@ -1357,7 +1386,14 @@ async def memory_exists(key: str) -> Dict[str, Any]:
     return {"success": True, "exists": bool(exists)}
 
 
-async def list_with_previews_async(prefix: str = "", limit: int = 100, preview_chars: int = 200, sort_by: str = "") -> Dict[str, Any]:
+async def list_with_previews_async(
+    prefix: str = "",
+    limit: int = 100,
+    preview_chars: int = 200,
+    sort_by: str = "",
+    tags: Optional[List[str]] = None,
+    exclude_trash: bool = False,
+) -> Dict[str, Any]:
     """
     Efficient list operation - single TCP call returns keys with preview/meta.
     Replaces the N+1 pattern of keys() + get_record() per key.
@@ -1365,7 +1401,11 @@ async def list_with_previews_async(prefix: str = "", limit: int = 100, preview_c
     Args:
         sort_by: "date" (newest first), "key" (alphabetical), or "" (no sort)
     """
-    payload = {"prefix": prefix, "limit": int(limit), "preview_chars": int(preview_chars), "sort_by": sort_by}
+    payload: Dict[str, Any] = {"prefix": prefix, "limit": int(limit), "preview_chars": int(preview_chars), "sort_by": sort_by}
+    if tags:
+        payload["tags"] = list(tags)
+    if exclude_trash:
+        payload["exclude_trash"] = True
     resp = await _send_request_async("list_with_previews", payload)
     if resp.get("error"):
         return {"success": False, "error": resp.get("error")}
@@ -1374,13 +1414,22 @@ async def list_with_previews_async(prefix: str = "", limit: int = 100, preview_c
         "success": True,
         "results": result.get("items", []),
         "truncated": result.get("truncated", False),
+        "total": result.get("total"),
+        "filtered": bool(result.get("filtered", False)),
     }
 
 
-async def memory_list(prefix: str = "", limit: int = 100, sort_by: str = "") -> Dict[str, Any]:
-    """List memory entries with optional prefix filter. Uses efficient server-side listing."""
-    result = await list_with_previews_async(prefix=prefix, limit=limit, preview_chars=200, sort_by=sort_by)
-    return result
+async def memory_list(
+    prefix: str = "",
+    limit: int = 100,
+    sort_by: str = "",
+    tags: Optional[List[str]] = None,
+    exclude_trash: bool = False,
+) -> Dict[str, Any]:
+    """List memory entries with optional prefix/tag/trash filters, applied server-side before the limit."""
+    return await list_with_previews_async(
+        prefix=prefix, limit=limit, preview_chars=200, sort_by=sort_by, tags=tags, exclude_trash=exclude_trash,
+    )
 
 
 async def memory_clear(prefix: str, hard: bool = False) -> Dict[str, Any]:

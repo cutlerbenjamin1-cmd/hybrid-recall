@@ -263,6 +263,8 @@ async def memory_unified(
     summary: bool = True,
     sort_by: str = "",
     tags: list = None,
+    prefix: str = "",
+    rerank: bool = False,
     offset: int = 0,
     max_chars: int = 0,
     separator: str = "\n\n",
@@ -312,7 +314,9 @@ async def memory_unified(
     elif action == "search":
         if not query:
             return {"success": False, "error": "query required for search action"}
-        return await ops.mem_search(query=query, top_k=limit, summary=summary, tags=tags)
+        return await ops.mem_search(
+            query=query, top_k=limit, summary=summary, tags=tags, prefix=prefix or "", rerank=bool(rerank),
+        )
     elif action == "get":
         if not key:
             return {"success": False, "error": "key required for get action"}
@@ -322,7 +326,11 @@ async def memory_unified(
             return {"success": False, "error": "key required for delete action"}
         return await ops.mem_delete(key=key)
     elif action == "list":
-        return await ops.mem_list(prefix="", limit=limit, sort_by=sort_by, tags=tags)
+        prefix = prefix or ""
+        return await ops.mem_list(
+            prefix=prefix, limit=limit, sort_by=sort_by or "date", tags=tags,
+            exclude_trash=not prefix.startswith("trash:"),
+        )
     else:
         return {"success": False, "error": f"Unknown action: {action}. Valid: store, append, replace_section, search, get, delete, list"}
 
@@ -439,7 +447,10 @@ _TOOL_REGISTRY.register(
         "learn:<topic> (discoveries), pref:<area> (user prefs), todo:<item>, code:<ref>. "
         "For large rolling docs (timelines, session logs) use append instead of store - massive token savings. "
         "For in-place section edits inside a long doc, use replace_section with HTML-comment markers like '<!-- name:start -->'/'<!-- name:end -->'. "
-        "Search is semantic with synonym expansion ('fast'->'quick'). Use preprocess=False for exact match. "
+        "Search is hybrid: semantic + keyword (BM25) candidates fused with RRF, so exact names and key words match well. "
+        "rerank=true reorders results with the cross-encoder when a reranker is running. "
+        "search/list accept tags and prefix filters, applied before the limit. list is newest-first by default. "
+        "delete moves an entry to trash:<key>; trash is hidden from search/list unless prefix starts with 'trash:'; deleting a trash: key removes it for good. "
         "When encountering issues or problems search for related context. On milestones: store session:latest."
     ),
     input_schema={
@@ -492,7 +503,15 @@ _TOOL_REGISTRY.register(
             "sort_by": {
                 "type": "string",
                 "enum": ["date", "key"],
-                "description": "Sort order for list: 'date' (newest first) or 'key' (alphabetical)."
+                "description": "Sort order for list: 'date' (newest first, default) or 'key' (alphabetical)."
+            },
+            "prefix": {
+                "type": "string",
+                "description": "For search/list: only keys starting with this prefix (e.g. 'todo:'). Use 'trash:' to see deleted entries."
+            },
+            "rerank": {
+                "type": "boolean",
+                "description": "For search: reorder results with the cross-encoder reranker (default: false). Requires a running reranker; falls back to fused order with a rerank_error field if it is down."
             },
             "tags": {
                 "type": "array",

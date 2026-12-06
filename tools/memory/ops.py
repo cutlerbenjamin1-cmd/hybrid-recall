@@ -763,29 +763,64 @@ async def mem_get(
         return _make_result(False, "mem_get", error=str(e), key=key)
 
 
+RERANK_CAP = 40  # single-slot cross-encoder: rerank at most this many candidates, append the rest in fused order
+
+
+async def _legacy_search_candidates(
+    query: str,
+    fetch_k: int,
+    tags: Optional[List[str]],
+    prefix: str,
+    exclude_trash: bool,
+    timeout_seconds: Optional[float],
+) -> List[Dict[str, Any]]:
+    """Dense-only candidates from a memory service that predates search_hybrid, filtered client-side."""
+    resp = await _with_timeout(vec_memory.memory_search(query=query, top_k=fetch_k), timeout_seconds, "mem_search")
+    if not resp.get("success", False):
+        raise RuntimeError(resp.get("error", "memory_search failed"))
+    tag_set = {t.lower() for t in tags or []}
+    hide_trash = exclude_trash and not prefix.startswith("trash:")
+    out = []
+    for item in resp.get("results", []):
+        key = item.get("key", "")
+        if prefix and not key.startswith(prefix):
+            continue
+        if hide_trash and key.startswith("trash:"):
+            continue
+        if tag_set and not tag_set <= {str(t).lower() for t in (item.get("meta") or {}).get("tags", [])}:
+            continue
+        out.append(item)
+    return out
+
+
 async def mem_search(
     query: str,
     top_k: int = DEFAULT_SEARCH_TOP_K,
     summary: bool = True,
     timeout_seconds: Optional[float] = DEFAULT_TIMEOUT_SECONDS,
-    preprocess: bool = True,
+    preprocess: bool = False,
     tags: Optional[List[str]] = None,
     rerank: bool = False,
+    prefix: str = "",
+    exclude_trash: bool = True,
 ) -> Dict[str, Any]:
     """
-    Semantic similarity search over vector memories.
+    Hybrid search over memories: dense + BM25 candidates, filtered before ranking.
 
     Args:
-        query: Search query text (will be embedded)
+        query: Search query text (embedded for the dense leg, tokenized for BM25)
         top_k: Maximum number of results to return
         summary: If True (default), return only keys/scores/previews (200 chars).
                  If False, return full text content.
         timeout_seconds: Operation timeout (None = no timeout)
-        preprocess: If True (default), apply query preprocessing (normalization,
-                    synonym expansion) before embedding. Set False for exact match.
+        preprocess: If True, apply the legacy synonym expansion before searching.
+                    Default False; it measurably hurts ranking with Qwen embeddings.
         tags: Optional list of tags to filter results (entry must have ALL specified tags).
-        rerank: If True, reorder candidates with the cross-encoder reranker
-                (requires a running reranker; default False, optional).
+        rerank: If True, reorder the top RERANK_CAP candidates with the cross-encoder
+                (requires a running reranker; default False, optional). On failure the
+                fused order is kept and the response carries rerank_error.
+        prefix: Only keys starting with this prefix.
+        exclude_trash: Hide trash: keys (default True) unless prefix starts with 'trash:'.
 
     Returns:
         {
@@ -795,12 +830,17 @@ async def mem_search(
             "items": [
                 {
                     "key": str,
-                    "similarity": float,
+                    "similarity": float,  # true cosine, also for keyword-only hits
+                    "bm25": float,  # only when the keyword leg matched
+                    "rerank_score": float,  # only when reranked
                     "preview": str  # (summary=True) or "text": str (summary=False)
                 },
                 ...
             ],
-            "truncated": bool  # True if more results exist beyond top_k
+            "truncated": bool,  # True if more candidates exist beyond top_k
+            "candidates": int,
+            "reranked": bool,
+            "rerank_error": str  # only when rerank was requested and failed
         }
 
     Raises:
@@ -812,92 +852,86 @@ async def mem_search(
             "message": "query must be a non-empty string",
         })
 
-    top_k = max(1, min(int(top_k), 1000))  # Clamp to reasonable range
+    top_k = max(1, min(int(top_k), 1000))
+    prefix = prefix or ""
 
-    # Apply query preprocessing if enabled
+    # Legacy synonym expansion: measured to hurt ranking with the Qwen embedder, so off by default.
     search_query = query
     if preprocess and QUERY_PREPROCESS_AVAILABLE:
         try:
-            normalized_query, query_length, expanded_tokens = preprocess_query(query)
+            normalized_query, _, expanded_tokens = preprocess_query(query)
             search_query = " ".join(expanded_tokens) if expanded_tokens else normalized_query
-            _log_debug("Query preprocessed", original=query[:50], expanded=search_query[:80], length=query_length)
         except Exception as e:
             _log_warn("Query preprocessing failed, using original", error=str(e))
-            search_query = query
 
     try:
-        # Over-fetch when reranking or tag-filtering, so the reranker has real candidates
-        # and we still have enough after filtering.
-        fetch_multiplier = 4 if rerank else (3 if tags else 1)
-        fetch_k = max(top_k * fetch_multiplier, top_k + 1)
-        search_resp = await _with_timeout(
-            vec_memory.memory_search(query=search_query, top_k=fetch_k),
+        n_each = max(12, top_k * 2)
+        hyb = await _with_timeout(
+            vec_memory.search_hybrid_async(
+                search_query, n_dense=n_each, n_lex=n_each, tags=tags, prefix=prefix, exclude_trash=exclude_trash,
+            ),
             timeout_seconds,
-            "mem_search"
+            "mem_search",
         )
+        if hyb.get("unsupported"):
+            # Old service filters nothing server-side: widen the dense fetch when filters must be applied here.
+            fetch_k = 1000 if (tags or prefix) else n_each * 2
+            results = await _legacy_search_candidates(
+                search_query, fetch_k, tags, prefix, exclude_trash, timeout_seconds,
+            )
+        elif not hyb.get("success", False):
+            return _make_result(False, "mem_search", error=hyb.get("error", "search_hybrid failed"))
+        else:
+            results = hyb.get("items", [])
 
-        if not search_resp.get("success", False):
-            return _make_result(False, "mem_search", error=search_resp.get("error", "memory_search failed"))
-
-        results = search_resp.get("results", [])
-
-        # Apply tag filtering if specified (entry must have ALL specified tags)
-        if tags:
-            tag_set = set(t.lower() for t in tags)
-            filtered_results = []
-            for item in results:
-                item_tags = item.get("meta", {}).get("tags", [])
-                item_tag_set = set(t.lower() for t in item_tags) if item_tags else set()
-                if tag_set.issubset(item_tag_set):
-                    filtered_results.append(item)
-            results = filtered_results
-
-        # Cross-encoder rerank: score each candidate against the original query and
-        # re-sort. Bi-encoder similarity is a cheap recall filter; the cross-encoder
-        # gives the actual relevance ranking.
         reranked = False
+        rerank_error: Optional[str] = None
         if rerank and results:
+            head, tail = results[:RERANK_CAP], results[RERANK_CAP:]
             try:
                 from tools.memory.qwen_client import rerank_async
-                # Truncate reranker inputs to keep cross-encoder within its token window.
-                # Head contains the key+title which is where most signal lives.
-                docs_for_rerank = [
-                    ((r.get("key", "") + " \n " + (r.get("text") or "")))[:1200]
-                    for r in results
-                ]
-                scored = await rerank_async(query, docs_for_rerank, top_k=None)
-                new_order = [results[idx] for idx, score in scored]
-                for (idx, score), item in zip(scored, new_order):
-                    item["rerank_score"] = score
-                results = new_order
+                docs = [(r.get("key", "") + " \n " + (r.get("text") or ""))[:1200] for r in head]
+                scored = await rerank_async(query, docs, top_k=None)
+                order = list(dict.fromkeys(idx for idx, _ in scored if 0 <= idx < len(head)))
+                for idx, score in scored:
+                    if 0 <= idx < len(head):
+                        head[idx]["rerank_score"] = score
+                seen = set(order)
+                head = [head[i] for i in order] + [r for i, r in enumerate(head) if i not in seen]
                 reranked = True
             except Exception as e:
-                _log_warn("rerank failed, falling back to bi-encoder order", error=str(e))
+                rerank_error = str(e)[:300]
+                _log_warn("rerank failed, keeping fused order", error=rerank_error)
+            results = head + tail
 
-        truncated = len(results) > top_k
         raw_items = results[:top_k]
-
-        # Apply summary mode - truncate text to preview
         if summary:
             items = []
             for item in raw_items:
                 text = item.get("text", "") or ""
-                preview = text[:200] + ("..." if len(text) > 200 else "")
-                items.append({
+                entry: Dict[str, Any] = {
                     "key": item.get("key", ""),
-                    "similarity": item.get("similarity", 0),
-                    "preview": preview,
-                    "tags": item.get("meta", {}).get("tags", []),
-                })
+                    "similarity": round(float(item.get("similarity", 0.0)), 4),
+                    "preview": text[:200] + ("..." if len(text) > 200 else ""),
+                    "tags": (item.get("meta") or {}).get("tags", []),
+                }
+                if item.get("bm25"):
+                    entry["bm25"] = item["bm25"]
+                if "rerank_score" in item:
+                    entry["rerank_score"] = round(float(item["rerank_score"]), 4)
+                items.append(entry)
         else:
             items = raw_items
 
+        extra = {"rerank_error": rerank_error} if rerank_error else {}
         return _make_result(
             True, "mem_search",
             query=query,
             items=items,
-            truncated=truncated,
+            truncated=len(results) > top_k,
+            candidates=len(results),
             reranked=reranked,
+            **extra,
         )
 
     except MemoryTimeoutError:
@@ -940,6 +974,9 @@ async def mem_delete(
             "type": "validation",
             "message": "key must be a non-empty string",
         })
+
+    if key.startswith("trash:"):
+        hard = True  # soft-deleting a trash entry would only nest it as trash:trash:...
 
     try:
         # FIXED: Use delete_async for exact key match instead of memory_clear(prefix=)
@@ -1001,9 +1038,11 @@ async def mem_list(
     sort_by: str = "",
     timeout_seconds: Optional[float] = DEFAULT_TIMEOUT_SECONDS,
     tags: Optional[List[str]] = None,
+    exclude_trash: bool = False,
 ) -> Dict[str, Any]:
     """
     List memory entries with optional prefix and tag filters.
+    Filters run in the service before the limit; exclude_trash hides trash: keys unless prefix starts with trash:.
 
     Args:
         prefix: Only return keys starting with this prefix
@@ -1031,13 +1070,12 @@ async def mem_list(
     Raises:
         MemoryTimeoutError: If operation times out
     """
-    limit = max(1, min(int(limit), 10000))  # Clamp to reasonable range
+    limit = max(1, min(int(limit), 100000))
+    prefix = prefix or ""
 
     try:
-        # Fetch extra results if tag filtering is enabled
-        fetch_limit = (limit * 3) if tags else (limit + 1)
         list_resp = await _with_timeout(
-            vec_memory.memory_list(prefix=prefix, limit=fetch_limit, sort_by=sort_by),
+            vec_memory.memory_list(prefix=prefix, limit=limit, sort_by=sort_by, tags=tags, exclude_trash=exclude_trash),
             timeout_seconds,
             "mem_list"
         )
@@ -1046,28 +1084,33 @@ async def mem_list(
             return _make_result(False, "mem_list", error=list_resp.get("error", "memory_list failed"))
 
         results = list_resp.get("results", [])
+        truncated = bool(list_resp.get("truncated", False))
+        total = list_resp.get("total")
 
-        # Apply tag filtering if specified (entry must have ALL specified tags)
-        if tags:
-            tag_set = set(t.lower() for t in tags)
-            filtered_results = []
-            for item in results:
-                item_tags = item.get("meta", {}).get("tags", [])
-                item_tag_set = set(t.lower() for t in item_tags) if item_tags else set()
-                if tag_set.issubset(item_tag_set):
-                    # Add tags to the result for visibility
-                    item["tags"] = item_tags
-                    filtered_results.append(item)
-            results = filtered_results
-
-        truncated = len(results) > limit
-        items = results[:limit]
+        if (tags or exclude_trash) and not list_resp.get("filtered"):
+            # Service predates server-side filters: fetch all it allows and filter here.
+            full = await _with_timeout(
+                vec_memory.memory_list(prefix=prefix, limit=100000, sort_by=sort_by),
+                timeout_seconds,
+                "mem_list"
+            )
+            tag_set = {t.lower() for t in tags or []}
+            hide_trash = exclude_trash and not prefix.startswith("trash:")
+            results = [
+                r for r in full.get("results", [])
+                if not (hide_trash and r.get("key", "").startswith("trash:"))
+                and tag_set <= {str(t).lower() for t in (r.get("meta") or {}).get("tags", [])}
+            ]
+            total = len(results)
+            truncated = total > limit or bool(full.get("truncated", False))
+            results = results[:limit]
 
         return _make_result(
             True, "mem_list",
             prefix=prefix,
-            results=items,  # FIXED: consumers expect "results" not "items"
+            results=results,  # FIXED: consumers expect "results" not "items"
             truncated=truncated,
+            total=total,
         )
 
     except MemoryTimeoutError:

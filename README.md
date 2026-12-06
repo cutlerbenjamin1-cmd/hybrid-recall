@@ -9,8 +9,9 @@ A local, self-hosted retrieval stack exposed over the Model Context Protocol
   semantic embeddings, fused with Reciprocal Rank Fusion).
 - **`retrieve`** - one unified search across the knowledge graph, memory, and
   docs, with KG-powered query expansion and RRF fusion.
-- **`memory`** - a semantic key/value store for cross-session notes
-  (store / append / replace-section / search / get / list).
+- **`memory`** - a key/value store for cross-session notes with hybrid
+  (semantic + BM25 keyword) search (store / append / replace-section / search /
+  get / list).
 - **`kg`** - an entity-relationship knowledge graph with hybrid search.
 
 Everything runs on your machine. The only external dependency is an
