@@ -1085,6 +1085,38 @@ def _setup_signal_handlers(loop: asyncio.AbstractEventLoop) -> None:
 # REQUEST HANDLER
 # ============================================================
 
+async def _rewrite_record_text(
+    key: str, old_meta: Optional[Dict[str, Any]], new_text: str, counter: str, tags: Optional[List[str]] = None
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Re-embed and store new_text as key's record; old_meta None creates it. Returns (value, error). Must hold _LOCK."""
+    embedding = await _embed_long_text_async(new_text)
+    if not embedding:
+        return None, {"type": "embed_failed", "message": "Failed to generate embedding"}
+    if old_meta is None:
+        meta = _build_meta(key, new_text, tags)
+        meta["updated_at"] = meta["created_at"]
+        meta[counter] = 1
+    else:
+        meta = dict(old_meta)
+        meta["length"] = len(new_text)
+        meta["word_count"] = len(new_text.split())
+        meta["updated_at"] = time.time()
+        meta[counter] = int(old_meta.get(counter, 0)) + 1
+        meta.setdefault("created_at", meta["updated_at"])
+        defaults = _build_meta(key, "", None)
+        meta.setdefault("category", defaults["category"])
+        meta.setdefault("tags", defaults["tags"])
+    value = {"text": new_text, "embedding": embedding, "meta": meta}
+    error = _validate_single_write(key, value)
+    if error:
+        return None, error
+    _apply_single_write(key, value)
+    idx = _get_vector_index()
+    if idx is not None:
+        idx.add(key, embedding)
+    return value, None
+
+
 async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     """Handle a single TCP request."""
     peer = writer.get_extra_info("peername")
@@ -1611,6 +1643,104 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                                                    new=len(new_content),
                                                    total=len(combined_text),
                                                    created=section_created)
+
+                elif method == "prepend":
+                    key = params.get("key")
+                    text = params.get("text")
+                    separator = params.get("separator", "\n\n")
+                    create_if_missing = params.get("create_if_missing", True)
+                    existing = _MEMORY.get(key) if isinstance(key, str) else None
+
+                    if not key or not isinstance(key, str):
+                        response["error"] = {"type": "validation", "message": "key must be a non-empty string"}
+                    elif not isinstance(text, str) or not text:
+                        response["error"] = {"type": "validation", "message": "text must be a non-empty string"}
+                    elif not isinstance(separator, str):
+                        response["error"] = {"type": "validation", "message": "separator must be a string"}
+                    elif existing is None and not create_if_missing:
+                        response["error"] = {"type": "not_found", "message": f"Key '{key}' does not exist (create_if_missing=False)"}
+                    elif existing is not None and (not isinstance(existing, dict) or "text" not in existing):
+                        response["error"] = {"type": "incompatible_record_type", "message": f"Key '{key}' holds a raw value, not a vector record. Cannot prepend."}
+                    else:
+                        old_text = (existing.get("text") or "") if existing is not None else ""
+                        combined_text = (text + separator + old_text) if old_text else text
+                        old_meta = (existing.get("meta") or {}) if existing is not None else None
+                        value, error = await _rewrite_record_text(key, old_meta, combined_text, "prepend_count", params.get("tags"))
+                        if error:
+                            response["error"] = error
+                            _log_warn("REQUEST", f"prepend rejected: {error['message']}", key=key)
+                        else:
+                            response["result"] = {
+                                "success": True,
+                                "key": key,
+                                "created": existing is None,
+                                "prepended_chars": len(text),
+                                "total_chars": len(combined_text),
+                                "total_bytes": _get_value_bytes(value),
+                                "prepend_count": value["meta"]["prepend_count"],
+                            }
+                            is_write_op = True
+                            _log_debug("REQUEST", f"prepend key={key}", prepended=len(text), total=len(combined_text))
+
+                elif method == "edit":
+                    # Exact-text replacements: each old_text must match once unless replace_all; all-or-nothing.
+                    key = params.get("key")
+                    edits = params.get("edits")
+                    existing = _MEMORY.get(key) if isinstance(key, str) else None
+
+                    if not key or not isinstance(key, str):
+                        response["error"] = {"type": "validation", "message": "key must be a non-empty string"}
+                    elif not isinstance(edits, list) or not edits:
+                        response["error"] = {"type": "validation", "message": "edits must be a non-empty list of {old_text, new_text, replace_all}"}
+                    elif existing is None:
+                        response["error"] = {"type": "not_found", "message": f"Key '{key}' not found"}
+                    elif not isinstance(existing, dict) or "text" not in existing:
+                        response["error"] = {"type": "incompatible_record_type", "message": f"Key '{key}' holds a raw value, not a vector record. Cannot edit."}
+                    else:
+                        original = existing.get("text") or ""
+                        edited = original
+                        replacements = 0
+                        failure = None
+                        for i, item in enumerate(edits):
+                            old = item.get("old_text") if isinstance(item, dict) else None
+                            new = item.get("new_text") if isinstance(item, dict) else None
+                            if not isinstance(old, str) or not old or not isinstance(new, str):
+                                failure = {"type": "validation", "message": f"edit {i}: needs a non-empty old_text and a new_text string", "edit_index": i}
+                                break
+                            count = edited.count(old)
+                            if count == 0:
+                                failure = {"type": "edit_not_found", "message": f"edit {i}: old_text not found (after the edits before it)", "edit_index": i}
+                                break
+                            if count > 1 and not item.get("replace_all"):
+                                failure = {"type": "edit_ambiguous", "message": f"edit {i}: old_text matches {count} times; add context or set replace_all", "edit_index": i, "matches": count}
+                                break
+                            edited = edited.replace(old, new) if item.get("replace_all") else edited.replace(old, new, 1)
+                            replacements += count if item.get("replace_all") else 1
+
+                        if failure:
+                            response["error"] = failure
+                        elif not edited.strip():
+                            response["error"] = {"type": "validation", "message": "the edits would leave the entry empty; use delete instead"}
+                        elif edited == original:
+                            response["result"] = {"success": True, "key": key, "changes_made": False, "total_chars": len(original)}
+                        else:
+                            value, error = await _rewrite_record_text(key, existing.get("meta") or {}, edited, "edit_count")
+                            if error:
+                                response["error"] = error
+                                _log_warn("REQUEST", f"edit rejected: {error['message']}", key=key)
+                            else:
+                                response["result"] = {
+                                    "success": True,
+                                    "key": key,
+                                    "changes_made": True,
+                                    "edits_applied": len(edits),
+                                    "replacements": replacements,
+                                    "total_chars": len(edited),
+                                    "total_bytes": _get_value_bytes(value),
+                                    "edit_count": value["meta"]["edit_count"],
+                                }
+                                is_write_op = True
+                                _log_debug("REQUEST", f"edit key={key}", edits=len(edits), total=len(edited))
 
                 elif method == "set_vector":
                     key = params.get("key")

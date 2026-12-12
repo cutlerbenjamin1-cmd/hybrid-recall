@@ -862,6 +862,29 @@ async def memory_replace_section_async(
     return {"success": True, **result}
 
 
+async def memory_prepend_async(
+    key: str,
+    text: str,
+    separator: str = "\n\n",
+    create_if_missing: bool = True,
+    tags: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    payload = {"key": key, "text": text, "separator": separator, "create_if_missing": create_if_missing}
+    if tags:
+        payload["tags"] = tags
+    resp = await _send_request_async("prepend", payload)
+    if resp.get("error"):
+        return {"success": False, "error": resp.get("error")}
+    return {"success": True, **(resp.get("result") or {})}
+
+
+async def memory_edit_async(key: str, edits: List[Dict[str, Any]]) -> Dict[str, Any]:
+    resp = await _send_request_async("edit", {"key": key, "edits": edits})
+    if resp.get("error"):
+        return {"success": False, "error": resp.get("error")}
+    return {"success": True, **(resp.get("result") or {})}
+
+
 async def get_vector_async(key: str) -> Optional[List[float]]:
     resp = await _send_request_async("get_vector", {"key": key})
     return resp.get("result")

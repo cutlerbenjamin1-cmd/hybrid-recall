@@ -271,8 +271,9 @@ async def memory_unified(
     end_marker: str = "",
     new_content: str = "",
     inclusive: bool = False,
+    edits: list = None,
 ) -> Dict[str, Any]:
-    """Unified memory tool. Actions: store, append, replace_section, search, get, delete, list."""
+    """Unified memory tool. Actions: store, append, prepend, edit, replace_section, search, get, delete, list."""
     action = (action or "").lower().strip()
 
     if action == "store":
@@ -293,6 +294,24 @@ async def memory_unified(
             create_if_missing=True if create_if_missing is None else create_if_missing,
             tags=tags,
         )
+    elif action == "prepend":
+        if not key:
+            return {"success": False, "error": "key required for prepend action"}
+        if not message:
+            return {"success": False, "error": "message required for prepend action (the fragment to put before the existing text)"}
+        return await ops.mem_prepend(
+            key=key,
+            text=message,
+            separator=separator,
+            create_if_missing=True if create_if_missing is None else create_if_missing,
+            tags=tags,
+        )
+    elif action == "edit":
+        if not key:
+            return {"success": False, "error": "key required for edit action"}
+        if not edits:
+            return {"success": False, "error": "edits required for edit action: [{old_text, new_text, replace_all}]"}
+        return await ops.mem_edit(key=key, edits=edits)
     elif action == "replace_section":
         if not key:
             return {"success": False, "error": "key required for replace_section action"}
@@ -330,7 +349,7 @@ async def memory_unified(
             exclude_trash=not prefix.startswith("trash:"),
         )
     else:
-        return {"success": False, "error": f"Unknown action: {action}. Valid: store, append, replace_section, search, get, delete, list"}
+        return {"success": False, "error": f"Unknown action: {action}. Valid: store, append, prepend, edit, replace_section, search, get, delete, list"}
 
 
 # ======================================================
@@ -379,7 +398,7 @@ _TOOL_REGISTRY.register(
         "SQLite database operations + document-corpus search. Commands: catalog, exec, list_databases, open_database, health_check, docs_search, docs_semantic_search, docs_hybrid, docs_full, docs_context, docs_search_in_doc, docs_stats. "
         "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. A \"quoted phrase\" is required: only chunks with those words in that order (matched by word stem) come back, none if no chunk has it. Returns total_matches (matching chunks, counted up to 10000). A required phrase found in over 10% of all chunks (\"of the\") is not ranked: chunks that also hold another query word come first, the rest in index order with score null (a note says so). A long chunk is shown as a 1,000-character preview: from its start, or from just before the required phrase when that lies further in (it then opens with '...'). "
         "**docs_semantic_search**: Embedding similarity search over docs. Use for general queries. "
-        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its rerank_score and similarity; the same text found in several documents is one result, with the other paths in also_in. "
+        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its similarity when the vector search found it and its rerank_score when reranked; the same text found in several documents is one result, with the other paths in also_in. "
         "**docs_full**: Retrieve complete document by exact path. Use sql param with path from search results. Wildcard % optional for fuzzy match. "
         "**docs_context**: Expand around a chunk - params: {chunk_id, before, after}. "
         "**docs_search_in_doc**: Hybrid search within a specific document - params: {query, limit, threshold}. sql=path. Returns chunk positions. "
@@ -437,6 +456,8 @@ _TOOL_REGISTRY.register(
         "On session start: get session:latest + project:overview. "
         "Semantic memory for cross-session persistence. Returns {success, results/value}. "
         "Actions: store (save key+message, full overwrite), append (add fragment to existing key without rewriting it - server concatenates and re-embeds), "
+        "prepend (same, but the fragment goes before the existing text, e.g. a status line on top), "
+        "edit (exact-text replacements inside an entry: edits=[{old_text, new_text, replace_all}], each old_text must match once unless replace_all, all-or-nothing), "
         "replace_section (in-place edit of marker-bounded region inside an existing entry), "
         "search (semantic query), get (exact key), delete, list. "
         "RAM-backed with async disk persist - use liberally. "
@@ -455,24 +476,29 @@ _TOOL_REGISTRY.register(
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["store", "append", "replace_section", "search", "get", "delete", "list"],
-                "description": "store=full overwrite, append=add fragment without rewrite, replace_section=in-place edit between markers, search=semantic query, get=exact key, delete=remove, list=all keys"
+                "enum": ["store", "append", "prepend", "edit", "replace_section", "search", "get", "delete", "list"],
+                "description": "store=full overwrite, append=add fragment at the end without rewrite, prepend=add fragment at the start, edit=exact old_text->new_text replacements, replace_section=in-place edit between markers, search=semantic query, get=exact key, delete=remove, list=all keys"
             },
             "key": {
                 "type": "string",
-                "description": "Storage key (e.g., 'learn:fusion-patterns'). Required for store/append/replace_section/get/delete."
+                "description": "Storage key (e.g., 'learn:fusion-patterns'). Required for store/append/prepend/edit/replace_section/get/delete."
             },
             "message": {
                 "type": "string",
-                "description": "Content for store/append. For store: full content (overwrites). For append: only the new fragment to add. Markdown supported."
+                "description": "Content for store/append/prepend. For store: full content (overwrites). For append/prepend: only the new fragment to add. Markdown supported."
             },
             "separator": {
                 "type": "string",
-                "description": "For append: string inserted between existing text and new fragment. Default '\\n\\n'. Pass '' for butt-join."
+                "description": "For append/prepend: string inserted between existing text and new fragment. Default '\\n\\n'. Pass '' for butt-join."
             },
             "create_if_missing": {
                 "type": "boolean",
-                "description": "For append (default True) and replace_section (default False): if True, create the key/section when it doesn't exist instead of erroring."
+                "description": "For append/prepend (default True) and replace_section (default False): if True, create the key/section when it doesn't exist instead of erroring."
+            },
+            "edits": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "For edit: [{old_text, new_text, replace_all}, ...] applied in order to the entry's text. Each old_text must match exactly once (unless replace_all); if any edit fails nothing is written."
             },
             "start_marker": {
                 "type": "string",

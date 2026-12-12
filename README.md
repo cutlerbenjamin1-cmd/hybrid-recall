@@ -10,8 +10,12 @@ A local, self-hosted retrieval stack exposed over the Model Context Protocol
   optional cross-encoder reranker on top.
 - **`retrieve`** - one unified search across memory and docs, fused with RRF.
 - **`memory`** - a key/value store for cross-session notes with hybrid
-  (semantic + BM25 keyword) search (store / append / replace-section / search /
-  get / list).
+  (semantic + BM25 keyword) search (store / append / prepend / edit /
+  replace-section / search / get / delete / list). `prepend` puts text on top
+  of an entry and `edit` makes exact-text replacements inside it (each
+  `old_text` must match once unless `replace_all`; one failing edit leaves the
+  entry unchanged), so a long note never has to be fetched and stored back
+  whole.
 
 Everything runs on your machine. The only external dependency is an
 OpenAI-compatible embedding server (a small `llama-server` process), and an
@@ -124,12 +128,16 @@ To run the models on a different machine, point `EMBED_SERVER_URL` /
   returns only chunks that hold those words in that order (matched by stem);
   `total_matches` says how many there are. `docs_hybrid` only prefers such
   chunks: they lead its keyword list, and nothing is dropped for lacking the
-  phrase.
+  phrase. In a large corpus, a required phrase found in more than a tenth of
+  all chunks (`"of the"`) is not ranked: chunks that also hold another query
+  word come first, and a `note` says so.
 - **When a part fails** (no embedding server, no reranker), `docs_hybrid` still
   answers from what is left and names the failed part in a `degraded` field.
 - **Results** carry `chunk_id` and `chunk_idx`, so `docs_context` can open the
   chunks around a hit. `docs_hybrid` also says which search found each result
-  (`found_by`) and gives its `similarity` and `rerank_score`. `docs_stats` lists
+  (`found_by`) and gives its `similarity` (when the vector search found it) and
+  its `rerank_score` (when reranked). When `threshold` removes every vector
+  hit, a `note` gives the best similarity reached. `docs_stats` lists
   the sources and doc types of the index; a `source` or `doc_type` filter that
   no document has is an error that lists the valid values. `docs_search` shows
   a long chunk as a 1,000-character preview, cut from its start or from just

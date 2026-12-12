@@ -656,6 +656,98 @@ async def mem_replace_section(
         return _make_result(False, "mem_replace_section", error=str(e), key=key)
 
 
+def _old_service_error(error: Any) -> Optional[Dict[str, Any]]:
+    """An error naming the fix when the running memory service predates the action, else None."""
+    # The service reports unknown methods with code resource_limit, so this must run before _check_resource_limit_error.
+    if isinstance(error, dict) and error.get("type") == "unknown_method":
+        return {
+            "type": "unknown_method",
+            "message": f"{error.get('message', 'Unknown method')}: the running memory service predates this action; "
+                       "restart the memory service (tools/memory_service.py) to load it",
+        }
+    return None
+
+
+async def mem_prepend(
+    key: str,
+    text: str,
+    separator: str = "\n\n",
+    create_if_missing: bool = True,
+    tags: Optional[List[str]] = None,
+    timeout_seconds: Optional[float] = DEFAULT_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Put text before an entry's existing text, server-side (the mirror of mem_append)."""
+    if not isinstance(key, str) or not key.strip():
+        return _make_result(False, "mem_prepend", error={"type": "validation", "message": "key must be a non-empty string"})
+    if not isinstance(text, str) or not text:
+        return _make_result(False, "mem_prepend", error={"type": "validation", "message": "text must be a non-empty string"})
+    if not isinstance(separator, str):
+        return _make_result(False, "mem_prepend", error={"type": "validation", "message": "separator must be a string"})
+
+    try:
+        resp = await _with_timeout(
+            vec_memory.memory_prepend_async(
+                key=key, text=text, separator=separator, create_if_missing=create_if_missing, tags=tags,
+            ),
+            timeout_seconds,
+            "mem_prepend",
+        )
+        if not resp.get("success", False):
+            outdated = _old_service_error(resp.get("error"))
+            if outdated:
+                return _make_result(False, "mem_prepend", error=outdated, key=key)
+            _check_resource_limit_error(resp, "mem_prepend", keys_attempted=1, bytes_attempted=len(text.encode("utf-8")))
+            return _make_result(False, "mem_prepend", error=resp.get("error", "prepend failed"), key=key)
+
+        return _make_result(
+            True,
+            "mem_prepend",
+            key=key,
+            created=resp.get("created", False),
+            prepended_chars=resp.get("prepended_chars", len(text)),
+            total_chars=resp.get("total_chars", 0),
+            total_bytes=resp.get("total_bytes", 0),
+            prepend_count=resp.get("prepend_count", 1),
+        )
+
+    except (MemoryResourceLimitError, MemoryTimeoutError):
+        raise
+    except Exception as e:
+        _log_error("mem_prepend failed", key=key, error=str(e))
+        return _make_result(False, "mem_prepend", error=str(e), key=key)
+
+
+async def mem_edit(
+    key: str,
+    edits: List[Dict[str, Any]],
+    timeout_seconds: Optional[float] = DEFAULT_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Exact-text replacements inside an entry, server-side: each old_text must match once unless replace_all; all-or-nothing."""
+    if not isinstance(key, str) or not key.strip():
+        return _make_result(False, "mem_edit", error={"type": "validation", "message": "key must be a non-empty string"})
+    if not isinstance(edits, list) or not edits or not all(isinstance(e, dict) for e in edits):
+        return _make_result(False, "mem_edit", error={"type": "validation", "message": "edits must be a non-empty list of {old_text, new_text, replace_all}"})
+
+    try:
+        resp = await _with_timeout(vec_memory.memory_edit_async(key=key, edits=edits), timeout_seconds, "mem_edit")
+        if not resp.get("success", False):
+            outdated = _old_service_error(resp.get("error"))
+            if outdated:
+                return _make_result(False, "mem_edit", error=outdated, key=key)
+            new_bytes = sum(len(str(e.get("new_text", "")).encode("utf-8")) for e in edits)
+            _check_resource_limit_error(resp, "mem_edit", keys_attempted=1, bytes_attempted=new_bytes)
+            return _make_result(False, "mem_edit", error=resp.get("error", "edit failed"), key=key)
+
+        fields = ("changes_made", "edits_applied", "replacements", "total_chars", "total_bytes", "edit_count")
+        return _make_result(True, "mem_edit", key=key, **{f: resp[f] for f in fields if f in resp})
+
+    except (MemoryResourceLimitError, MemoryTimeoutError):
+        raise
+    except Exception as e:
+        _log_error("mem_edit failed", key=key, error=str(e))
+        return _make_result(False, "mem_edit", error=str(e), key=key)
+
+
 async def mem_get(
     key: str,
     offset: int = 0,
