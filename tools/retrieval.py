@@ -1,13 +1,12 @@
 """
 Unified Retrieval Tool
 
-Combines KG, Memory, and Docs search with KG-powered query expansion
-and reciprocal rank fusion for optimal results.
+Combines Memory and Docs search with reciprocal rank fusion.
 
 Usage:
     result = await retrieve(
         query="transformer inference optimization",
-        sources=["kg", "docs"],
+        sources=["docs", "memory"],
         limit=10
     )
 """
@@ -17,13 +16,10 @@ import httpx
 from typing import Dict, List, Any, Optional
 
 # Internal imports - use actual module paths
-from tools.knowledge_graph import knowledge_graph
 from tools.sqlite import docs_search, docs_semantic_search
 from tools.memory.ops import mem_search
 
 # Configuration
-MAX_KG_EXPANSION_TERMS = 5  # Max entities to add to query
-MIN_EXPANSION_SCORE = 0.5  # Min KG score to qualify for expansion
 MAX_RESULTS_PER_SOURCE = 20  # Before fusion
 DEFAULT_FINAL_LIMIT = 10
 
@@ -46,117 +42,18 @@ from tools.config import (
 )
 
 
-def _clean_for_fts5(text: str) -> str:
-    """Clean text for FTS5 query safety."""
-    cleaned = text.replace('"', '').replace("'", "")
-    cleaned = cleaned.replace("(", "").replace(")", "")
-    cleaned = cleaned.replace("*", "").replace("-", " ")
-    return cleaned.strip()
-
-
-async def _expand_query_via_kg(
-    query: str,
-    max_terms: int = MAX_KG_EXPANSION_TERMS
-) -> tuple[str, List[str], List[Dict]]:
-    """
-    Use KG to find related entities and expand the query.
-    
-    Returns:
-        tuple: (expanded_fts5_query, list_of_expansion_terms, kg_entities)
-    """
-    # Search KG for related entities
-    kg_result = await knowledge_graph(
-        action="search",
-        query=query,
-        limit=max_terms,
-        mode="hybrid"
-    )
-    
-    if not kg_result.get("success"):
-        return query, [], []
-    
-    entities = kg_result.get("entities", [])
-    if not entities:
-        return query, [], entities
-    
-    # Filter by score threshold - low-scoring entities are noise
-    entities = [e for e in entities if e.get("score", 0) >= MIN_EXPANSION_SCORE]
-    if not entities:
-        return query, [], []
-    
-    # Extract entity names for expansion
-    expansion_terms = []
-    for entity in entities:
-        name = entity.get("name", "")
-        if name and name.lower() != query.lower():
-            clean_name = _clean_for_fts5(name)
-            if clean_name and len(clean_name) > 2:
-                expansion_terms.append(clean_name)
-    
-    # Build expanded FTS5 query with OR clauses.
-    # EVERY token is quoted: FTS5 treats "word" identically to word, and
-    # quoting is the only escape that survives any special character. The
-    # result is a prebuilt FTS5 query - callers must pass it to docs_search
-    # with escape=False, or re-escaping neutralizes the OR operators and
-    # shatters multi-word phrases into bag-of-words.
-    if expansion_terms:
-        quoted_terms = [f'"{term}"' for term in expansion_terms[:max_terms]]
-        query_words = [w.replace('"', ' ').strip() for w in query.split()]
-        query_parts = [f'"{w}"' for w in query_words if w]
-        base_query = " OR ".join(query_parts)
-        expanded_query = f"{base_query} OR " + " OR ".join(quoted_terms)
-    else:
-        expanded_query = query
-    
-    return expanded_query, expansion_terms, entities
-
-
-async def _fetch_kg(query: str, limit: int) -> List[Dict]:
-    """Fetch from Knowledge Graph."""
-    kg_result = await knowledge_graph(
-        action="search",
-        query=query,
-        limit=limit,
-        mode="hybrid"
-    )
-    
-    if not kg_result.get("success"):
-        return []
-    
-    entities = kg_result.get("entities", [])
-    
-    return [
-        {
-            "source": "kg",
-            "id": f"kg:{e.get('name')}",
-            "title": e.get("name"),
-            "content": "; ".join(e.get("observations", [])[:3]),
-            "type": e.get("type"),
-            "score": e.get("score", 0),
-            "metadata": {
-                "entity_type": e.get("type"),
-                "observation_count": len(e.get("observations", []))
-            }
-        }
-        for e in entities
-    ]
-
-
 async def _fetch_docs_fts5(
     query: str,
     doc_type: str = None,
     doc_source: str = None,
-    limit: int = MAX_RESULTS_PER_SOURCE,
-    escape: bool = True
+    limit: int = MAX_RESULTS_PER_SOURCE
 ) -> List[Dict]:
-    """Fetch from docs via FTS5. escape=False for prebuilt FTS5 queries
-    (KG-expanded) that are already quoted and OR-joined."""
+    """Fetch from docs via FTS5."""
     result = await docs_search(
         query=query,
         doc_type=doc_type,
         source=doc_source,
-        limit=limit,
-        escape=escape
+        limit=limit
     )
     
     if not result.get("success"):
@@ -458,8 +355,6 @@ async def retrieve(
     query: str,
     sources: List[str] = None,
     limit: int = DEFAULT_FINAL_LIMIT,
-    expand_query: bool = True,
-    include_kg_entities: bool = True,
     semantic_threshold: float = SEMANTIC_THRESHOLD,
     doc_type: str = None,
     doc_source: str = None,
@@ -468,10 +363,9 @@ async def retrieve(
     rerank_top_n: int = DEFAULT_RERANK_TOP_N
 ) -> Dict[str, Any]:
     """
-    Unified retrieval across KG, Memory, and Docs.
+    Unified retrieval across Memory and Docs.
     
     Features:
-    - KG-powered query expansion (finds related concepts)
     - Parallel multi-source fetch
     - Reciprocal rank fusion for ranking
     - Optional cross-encoder reranking (BGE-reranker-v2-m3)
@@ -480,15 +374,12 @@ async def retrieve(
     
     Args:
         query: Search query
-        sources: Sources to search ["kg", "docs", "memory"]
-                 Default: ["kg", "docs", "memory"]
+        sources: Sources to search ["docs", "memory"] (default: both)
         limit: Max results after fusion (default: 10)
-        expand_query: Use KG for query expansion (default: True)
-        include_kg_entities: Include KG entities in results (default: True)
-        semantic_threshold: Min similarity for semantic search (default: 0.5)
+        semantic_threshold: Min similarity for semantic search (default: config.SEMANTIC_THRESHOLD)
         doc_type: Filter docs by type (markdown, json, code, etc.)
         doc_source: Filter docs by source (github, arxiv, devdocs, etc.)
-        compact: Low token mode - shorter snippets, fewer KG entities (default: True)
+        compact: Low token mode - shorter snippets (default: True)
         rerank: Use cross-encoder reranking for better relevance (default: False, optional)
         rerank_top_n: Candidates to fetch before reranking (default: 20)
     
@@ -496,7 +387,6 @@ async def retrieve(
         {
             "success": True,
             "query": "original query",
-            "expanded_query": "...",  # Only if expansion added terms
             "results": [{source, title, content, metadata}, ...],
             "stats": {elapsed_sec, candidates, returned}
         }
@@ -505,7 +395,7 @@ async def retrieve(
     start_time = time.time()
     
     if sources is None:
-        sources = ["kg", "docs", "memory"]
+        sources = ["docs", "memory"]
     
     # Normalize sources
     sources = [s.lower() for s in sources]
@@ -517,57 +407,14 @@ async def retrieve(
         "stats": {}
     }
     
-    # Step 1: KG-powered query expansion
-    expanded_query = query
-    kg_entities_from_expansion = []
-    
-    if expand_query and "docs" in sources:
-        expanded_query, expansion_terms, kg_entities_from_expansion = await _expand_query_via_kg(query)
-        if expanded_query != query:
-            results["expanded_query"] = expanded_query
-    
-    # Step 2: Parallel fetch from all sources
+    # Step 1: Parallel fetch from all sources
     fetch_tasks = []
     source_names = []
     
-    # KG results handling - avoid double query when expansion already fetched KG
-    kg_results_from_expansion = None
-    if "kg" in sources:
-        if kg_entities_from_expansion:
-            # OPTIMIZATION: Reuse expansion entities for RRF instead of re-querying KG
-            kg_results_from_expansion = [
-                {
-                    "source": "kg",
-                    "id": f"kg:{e.get('name')}",
-                    "title": e.get("name"),
-                    "content": "; ".join(e.get("observations", [])[:3]),
-                    "type": e.get("type"),
-                    "score": e.get("score", 0),
-                    "metadata": {
-                        "entity_type": e.get("type"),
-                        "observation_count": len(e.get("observations", []))
-                    }
-                }
-                for e in kg_entities_from_expansion
-            ]
-        else:
-            # No expansion - need to fetch KG separately
-            fetch_tasks.append(_fetch_kg(query, MAX_RESULTS_PER_SOURCE))
-            source_names.append("kg")
-    
     if "docs" in sources:
-        # Use expanded query for FTS5. When expansion ran, the query is
-        # prebuilt FTS5 (every token quoted, OR-joined) - it must NOT be
-        # re-escaped or the ORs become literal terms and phrases shatter.
-        fetch_tasks.append(_fetch_docs_fts5(
-            expanded_query,
-            doc_type=doc_type,
-            doc_source=doc_source,
-            escape=(expanded_query == query)
-        ))
+        fetch_tasks.append(_fetch_docs_fts5(query, doc_type=doc_type, doc_source=doc_source))
         source_names.append("docs_fts5")
         
-        # Use original query for semantic (expansion hurts semantic)
         fetch_tasks.append(_fetch_docs_semantic(
             query,
             doc_type=doc_type,
@@ -586,7 +433,7 @@ async def retrieve(
     else:
         fetch_results = []
     
-    # Step 3: Collect results by source
+    # Step 2: Collect results by source
     all_results = {}
     for name, result in zip(source_names, fetch_results):
         if isinstance(result, Exception):
@@ -595,25 +442,19 @@ async def retrieve(
         all_results[name] = result
         results["stats"][f"{name}_count"] = len(result)
     
-    # Add KG results from expansion if we reused them (avoid double KG query)
-    if kg_results_from_expansion is not None:
-        all_results["kg"] = kg_results_from_expansion
-        results["stats"]["kg_count"] = len(kg_results_from_expansion)
-        results["stats"]["kg_reused_from_expansion"] = True
-    
-    # Step 4: Reciprocal Rank Fusion
+    # Step 3: Reciprocal Rank Fusion
     # If reranking, fetch more candidates for reranker to work with
     fusion_limit = rerank_top_n if rerank else limit
     fused = _reciprocal_rank_fusion(all_results, fusion_limit, query=query)
     
-    # Step 5: Optional cross-encoder reranking
+    # Step 4: Optional cross-encoder reranking
     if rerank and fused:
         fused = await _rerank_results(query, fused, top_n=limit)
         results["stats"]["reranked"] = True
     else:
         results["stats"]["reranked"] = False
     
-    # Step 6: Apply compact mode and strip output noise
+    # Step 5: Apply compact mode and strip output noise
     content_len = COMPACT_CONTENT_LENGTH if compact else FULL_CONTENT_LENGTH
     
     for r in fused:
@@ -623,7 +464,7 @@ async def retrieve(
         if "metadata" in r:
             r["metadata"] = {
                 k: v for k, v in r["metadata"].items()
-                if k in ("path", "key", "entity_type")
+                if k in ("path", "key")
             }
         # Normalize source to broad category
         src = r.get("source", "")

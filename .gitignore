@@ -33,9 +33,8 @@ data/*
 *.sqlite
 *.npy
 *.pkl
-embed_cache/
+docs_vectors/
 memory_autosave.json
-knowledge_graph.jsonl
 
 # Logs / OS cruft
 *.log

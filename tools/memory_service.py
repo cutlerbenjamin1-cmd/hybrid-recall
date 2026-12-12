@@ -97,6 +97,7 @@ from tools.memory.qwen_client import (
     embed_long_batch as _embed_long_batch,
     embed_long_text_async as _embed_long_text_async,
     embed_long_batch_async as _embed_long_batch_async,
+    embed_query_async as _embed_query_async,
     EMBED_DIM,
 )
 from tools.memory.hybrid_index import HybridIndex
@@ -1129,11 +1130,11 @@ async def handle_request(reader: asyncio.StreamReader, writer: asyncio.StreamWri
             if method in ("search_text", "search_keys", "search_hybrid", "find_similar_thoughts"):
                 _q = params.get("query", "")
                 if isinstance(_q, str) and _q.strip():
-                    query_arr = np.asarray(await _embed_long_text_async(_q), dtype=np.float32)
+                    query_arr = np.asarray(await _embed_query_async(_q), dtype=np.float32)
             elif method == "init_conversation":
                 _ctx = params.get("context", "")
                 if isinstance(_ctx, str) and _ctx.strip():
-                    query_arr = np.asarray(await _embed_long_text_async(_ctx), dtype=np.float32)
+                    query_arr = np.asarray(await _embed_query_async(_ctx), dtype=np.float32)
 
             async with _LOCK:
                 # ==================== READ OPERATIONS ====================

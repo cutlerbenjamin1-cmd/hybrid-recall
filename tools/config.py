@@ -46,12 +46,13 @@ MAGNET_ALLOW_TRIGGERS = {
 # RRF penalty multiplier for magnet sources when triggers absent
 MAGNET_PENALTY = 0.1  # 90% score reduction
 
-# Semantic search threshold (consistent across retrieve() and docs_hybrid)
-SEMANTIC_THRESHOLD = 0.5  # Industry standard minimum similarity
+# Floor for vector hits. Scale of last-token vectors with the query instruction: a relevant hit scores
+# roughly 0.5 to 0.75, unrelated text about 0.2.
+SEMANTIC_THRESHOLD = 0.25
 
 # Lexical gate: if FTS5 returns fewer than this, boost semantic threshold
 LEXICAL_GATE_MIN_RESULTS = 2
-LEXICAL_GATE_BOOSTED_THRESHOLD = 0.6  # Higher bar when no lexical anchor
+LEXICAL_GATE_BOOSTED_THRESHOLD = 0.4  # Higher bar when no lexical anchor
 
 
 def query_has_magnet_triggers(query: str) -> bool:

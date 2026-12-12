@@ -1,19 +1,17 @@
-# Core runtime: MCP server + the sqlite / retrieve / memory / kg tools
+# Core runtime: MCP server + the sqlite / retrieve / memory tools
 mcp>=1.2.0,<2
 aiosqlite>=0.19
-numpy>=1.24
+numpy>=2.0
 httpx>=0.24
 orjson>=3.9
 aiofiles>=23.0
 pydantic>=2.0
 PyYAML>=6.0
 
-# Document ingestion pipeline (scripts/ingest_docs.py, scripts/embed_docs.py)
+# Document ingestion (scripts/ingest_docs.py): token counts, HTML and large-JSON extraction
 ijson>=3.2
 tiktoken>=0.5
 trafilatura>=1.6
-tqdm>=4.65
-requests>=2.31
 
 # Optional: FAISS HNSW index for faster memory search at scale (10k+ vectors).
 # The memory service falls back to a linear scan if this is not installed.

@@ -573,7 +573,7 @@ def preprocess_query(query: str) -> Tuple[str, str, List[str]]:
     """
     Preprocess a search query with normalization and synonym expansion.
     
-    This is the main entry point used by ops.py and knowledge_graph.py.
+    This is the main entry point used by ops.py.
     
     Args:
         query: Raw search query string

@@ -2,11 +2,10 @@
 """
 hybrid-recall MCP server (stdio transport).
 
-Exposes four tools over the Model Context Protocol:
-  - sqlite    : hybrid document-corpus search (FTS5 keyword + semantic + RRF)
-  - retrieve  : unified KG + memory + docs retrieval with RRF fusion
+Exposes three tools over the Model Context Protocol:
+  - sqlite    : hybrid document-corpus search (FTS5 keyword + vectors, optional reranker)
+  - retrieve  : unified memory + docs retrieval with RRF fusion
   - memory    : semantic key/value memory (store / append / search / get / ...)
-  - kg        : entity-relationship knowledge graph
 
 Requires an OpenAI-compatible embedding server (Qwen3-Embedding-4B by default;
 see .env.example). The memory and retrieve tools also need the memory service
@@ -71,7 +70,6 @@ _RP.cancel = _safe_cancel
 from tools.sqlite import sqlite
 from tools.retrieval import retrieve
 from tools.memory import ops
-import tools.knowledge_graph as knowledge_graph
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG if DEBUG_MODE else logging.INFO)
@@ -378,23 +376,24 @@ _TOOL_REGISTRY.register(
     name="sqlite",
     func=sqlite,
     description=(
-        "SQLite database operations + document-corpus search. Commands: catalog, exec, list_databases, open_database, health_check, docs_search, docs_semantic_search, docs_hybrid, docs_full, docs_context, docs_search_in_doc. "
-        "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. "
+        "SQLite database operations + document-corpus search. Commands: catalog, exec, list_databases, open_database, health_check, docs_search, docs_semantic_search, docs_hybrid, docs_full, docs_context, docs_search_in_doc, docs_stats. "
+        "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. A \"quoted phrase\" is required: only chunks with those words in that order (matched by word stem) come back, none if no chunk has it. Returns total_matches (matching chunks, counted up to 10000). A required phrase found in over 10% of all chunks (\"of the\") is not ranked: chunks that also hold another query word come first, the rest in index order with score null (a note says so). A long chunk is shown as a 1,000-character preview: from its start, or from just before the required phrase when that lies further in (it then opens with '...'). "
         "**docs_semantic_search**: Embedding similarity search over docs. Use for general queries. "
-        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. "
+        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its rerank_score and similarity; the same text found in several documents is one result, with the other paths in also_in. "
         "**docs_full**: Retrieve complete document by exact path. Use sql param with path from search results. Wildcard % optional for fuzzy match. "
         "**docs_context**: Expand around a chunk - params: {chunk_id, before, after}. "
         "**docs_search_in_doc**: Hybrid search within a specific document - params: {query, limit, threshold}. sql=path. Returns chunk positions. "
-        "All docs search commands: query via 'sql' param. docs_* filters: {doc_type, source, limit, threshold}. "
+        "**docs_stats**: Documents and chunks per source and doc_type (no params). "
+        "All docs search commands: query via 'sql' param. docs_* filters: {doc_type, source, limit, threshold, rerank, include_hidden}. An unknown source or doc_type is an error that lists the valid ones. Search results carry chunk_id and chunk_idx (for docs_context). Chunks on an optional hide-list are left out unless include_hidden is true. "
         "docs_* results are pre-chunked - do NOT use file reads; run more searches or use docs_context/docs_full instead."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "command": {"type": "string", "enum": ["exec", "catalog", "list_databases", "open_database", "health_check", "docs_search", "docs_semantic_search", "docs_hybrid", "docs_full", "docs_context", "docs_search_in_doc"]},
+            "command": {"type": "string", "enum": ["exec", "catalog", "list_databases", "open_database", "health_check", "docs_search", "docs_semantic_search", "docs_hybrid", "docs_full", "docs_context", "docs_search_in_doc", "docs_stats"]},
             "sqlite_file": {"type": "string", "description": "Database path: absolute or relative (resolved under ./data/). Ignored for docs_* commands."},
             "sql": {"type": "string", "description": "SQL query, or search query for docs_search"},
-            "params": {"type": "object", "description": "Query params or search filters: {doc_type, source, limit, threshold}"},
+            "params": {"type": "object", "description": "Query params or search filters: {doc_type, source, limit, threshold, rerank, include_hidden}"},
             "write": {"type": "boolean"}
         },
         "required": ["command"]
@@ -405,9 +404,8 @@ _TOOL_REGISTRY.register(
     name="retrieve",
     func=retrieve,
     description=(
-        "Unified retrieval across KG, Memory, and Docs with KG-powered query expansion. "
+        "Unified retrieval across Memory and Docs. "
         "Use for conceptual queries where keyword search fails. "
-        "Automatically expands query using KG domain knowledge (e.g., 'transformer optimization' -> includes KV cache, Flash Attention). "
         "Fuses results via reciprocal rank fusion. Returns results with source attribution. "
         "Default: compact=true (shorter snippets, ~500-800 tokens). Use compact=false for full content (~2000 tokens)."
     ),
@@ -417,12 +415,11 @@ _TOOL_REGISTRY.register(
             "query": {"type": "string", "description": "Search query"},
             "sources": {
                 "type": "array",
-                "items": {"type": "string", "enum": ["kg", "docs", "memory"]},
-                "description": "Sources to search (default: ['kg', 'docs', 'memory'])"
+                "items": {"type": "string", "enum": ["docs", "memory"]},
+                "description": "Sources to search (default: ['docs', 'memory'])"
             },
             "limit": {"type": "integer", "description": "Max results (default: 10)"},
-            "expand_query": {"type": "boolean", "description": "Use KG for query expansion (default: true)"},
-            "semantic_threshold": {"type": "number", "description": "Min similarity for semantic search (default: 0.5)"},
+            "semantic_threshold": {"type": "number", "description": "Min similarity for semantic search (default: 0.25)"},
             "doc_type": {"type": "string", "description": "Filter docs by type (markdown, json, code, etc.)"},
             "doc_source": {"type": "string", "description": "Filter docs by source (github, arxiv, devdocs, etc.)"},
             "compact": {"type": "boolean", "description": "Low token mode: shorter snippets (200 chars). Default: true. Set false for full content (500 chars)."},
@@ -463,7 +460,7 @@ _TOOL_REGISTRY.register(
             },
             "key": {
                 "type": "string",
-                "description": "Storage key (e.g., 'learn:kg-patterns'). Required for store/append/replace_section/get/delete."
+                "description": "Storage key (e.g., 'learn:fusion-patterns'). Required for store/append/replace_section/get/delete."
             },
             "message": {
                 "type": "string",
@@ -519,46 +516,6 @@ _TOOL_REGISTRY.register(
                 "description": "Tags for filtering (search/list) or storing. Auto-extracted from key prefix (learn:topic -> ['learn'])."
             },
             "user_id": {"type": "string", "description": "User namespace. Default: 'default'."}
-        },
-        "required": ["action"]
-    }
-)
-
-_TOOL_REGISTRY.register(
-    name="kg",
-    func=knowledge_graph.knowledge_graph,
-    description=(
-        "Entity-relationship graph for structured facts. Use for entities with relationships - concepts, tools, people, patterns. Check here before semantic_search. "
-        "For free-form text/learnings, use memory instead. "
-        "Hybrid search (70% semantic + 30% keyword). Limits: 10K entities, 100 obs/entity. Audit log for destructive ops. "
-        "Actions: create_entities, create_relations, add_observations, delete_entities, delete_relations, search, neighbors, stats, read, prune, remove_observation, update_entity, rename_entity, merge_entities, batch. "
-        "IMPORTANT: Always specify entity_type when creating entities - omitting it defaults to 'unknown' which pollutes the graph. Knowledge graph is stored as JSONL."
-    ),
-    input_schema={
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["create_entities", "create_relations", "add_observations", "delete_entities", "delete_relations", "search", "neighbors", "stats", "read", "prune", "remove_observation", "update_entity", "rename_entity", "merge_entities", "batch"]},
-            "entities": {"type": "array", "items": {"type": "object"}},
-            "relations": {"type": "array", "items": {"type": "object"}},
-            "entity_name": {"type": "string"},
-            "names": {"type": "array", "items": {"type": "string"}},
-            "observations": {"type": "array", "items": {"type": "string"}},
-            "query": {"type": "string"},
-            "depth": {"type": "integer", "minimum": 1, "maximum": 5},
-            "limit": {"type": "integer", "minimum": 1},
-            "mode": {"type": "string", "enum": ["hybrid", "semantic", "keyword"], "description": "Search mode: hybrid (default, 70% semantic + 30% keyword), semantic (embeddings only), keyword (substring only)"},
-            "min_similarity": {"type": "number", "minimum": 0, "maximum": 1, "description": "Minimum semantic similarity threshold (default 0.25)"},
-            "preprocess": {"type": "boolean", "description": "Expand synonyms in search query (default True)"},
-            "max_age_days": {"type": "number", "description": "Prune: only entities older than this (default 30)"},
-            "min_connections": {"type": "integer", "description": "Prune: only entities with <= this many connections (default 0)"},
-            "dry_run": {"type": "boolean", "description": "Prune: if true, just report candidates (default true)"},
-            "observation": {"type": "string", "description": "Single observation text for remove_observation"},
-            "updates": {"type": "object", "description": "Fields to update: entity_type, description, aliases, parent_type"},
-            "old_name": {"type": "string", "description": "Current entity name for rename_entity"},
-            "new_name": {"type": "string", "description": "New entity name for rename_entity"},
-            "source_entity": {"type": "string", "description": "Entity to merge from (will be deleted)"},
-            "target": {"type": "string", "description": "Entity to merge into (will be kept)"},
-            "operations": {"type": "array", "items": {"type": "object"}, "description": "List of operations for batch action. Each op needs 'op' key: {op: 'add_observations', entity_name: 'X', observations: [...]}, {op: 'create_relations', relations: [{from, to, relation_type}]}, {op: 'create_entities', entities: [...]}, {op: 'delete_entities', names: [...]}"}
         },
         "required": ["action"]
     }
@@ -623,7 +580,7 @@ async def main():
         log("The memory and retrieve tools need the memory daemon: run scripts/start_memory first.")
 
     capabilities = server.get_capabilities(NotificationOptions(), {})
-    init = InitializationOptions(server_name="hybrid-recall", server_version="0.1.0", capabilities=capabilities)
+    init = InitializationOptions(server_name="hybrid-recall", server_version="0.2.0", capabilities=capabilities)
 
     log("Starting stdio server...")
     async with stdio_server() as (read_stream, write_stream):

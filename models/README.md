@@ -26,7 +26,11 @@ scripts/start_embeddings.sh        # Windows: scripts\start_embeddings.bat
 ```
 
 Key flags (baked into the start script):
-- `--embedding --pooling mean` - **mean pooling is required** for this model.
+- `--embedding --pooling last` - **last-token pooling is required.** Qwen3-Embedding is
+  trained to put the meaning of a text into its final end-of-text token. hybrid-recall's
+  query instruction and similarity thresholds assume that, and vectors made with mean
+  pooling (the 0.1 default) do not mix with it. `scripts/embed_docs.py` checks the server
+  before it writes anything.
 - `-ub 5120` - the physical micro-batch is the hard ceiling on a single input.
   It must be **>= `EMBED_MAX_TOKENS`** (default 4500) or the server returns
   `HTTP 500 "input too large"`. If you lower `-ub` for VRAM, lower
@@ -58,7 +62,11 @@ Any server placed behind these URLs must speak:
 request:  {"input": "text" | ["text", ...], "model": "qwen"}
 response: {"data": [{"embedding": [<2560 floats>], "index": 0}, ...]}
 ```
-Vectors must be L2-normalized server-side (do not renormalize client-side).
+Vectors must be L2-normalized server-side (do not renormalize client-side). Stored texts are
+sent as they are; search queries are sent with the instruction prefix
+`Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:`
+in front (`QUERY_INSTRUCTION` in `tools/memory/qwen_client.py`). The server has to end every
+input with the model's end-of-text token; `llama-server` does this for the official GGUF.
 
 **Rerank** - `POST /v1/rerank`
 ```

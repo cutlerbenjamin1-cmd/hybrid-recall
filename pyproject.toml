@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hybrid-recall"
-version = "0.1.0"
-description = "Local, self-hosted hybrid retrieval over MCP: FTS5 + Qwen3 embeddings + RRF fusion + optional cross-encoder reranking across your docs, memory, and a knowledge graph."
+version = "0.2.0"
+description = "Local, self-hosted hybrid retrieval over MCP: FTS5 + Qwen3 embeddings + RRF fusion + optional cross-encoder reranking across your docs and memory."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [{ name = "cutlerbenjamin1-cmd" }]
-keywords = ["mcp", "rag", "retrieval", "embeddings", "reranking", "knowledge-graph", "semantic-search", "fts5"]
+keywords = ["mcp", "rag", "retrieval", "embeddings", "reranking", "semantic-search", "fts5"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -26,7 +26,7 @@ classifiers = [
 dependencies = [
     "mcp>=1.2.0,<2",
     "aiosqlite>=0.19",
-    "numpy>=1.24",
+    "numpy>=2.0",
     "httpx>=0.24",
     "orjson>=3.9",
     "aiofiles>=23.0",
@@ -35,13 +35,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Document ingestion pipeline (scripts/ingest_docs.py, scripts/embed_docs.py)
+# Document ingestion (scripts/ingest_docs.py): token counts, HTML and large-JSON extraction
 ingest = [
     "ijson>=3.2",
     "tiktoken>=0.5",
     "trafilatura>=1.6",
-    "tqdm>=4.65",
-    "requests>=2.31",
 ]
 # Optional FAISS HNSW index for faster memory search at 10k+ vectors.
 faiss = ["faiss-cpu>=1.7"]

@@ -1,5 +1,5 @@
 """
-Qwen3-Embedding-4B client for memory + KG services.
+Qwen3-Embedding-4B client for the memory service.
 
 Drop-in replacement for tools.memory.embeddings public API:
     EMBED_DIM, EMBED_VERSION,
@@ -7,7 +7,8 @@ Drop-in replacement for tools.memory.embeddings public API:
     embed_text_batch, embed_text_batch_np
 
 Plus new primitives:
-    embed_text_async, embed_batch_async, rerank, rerank_async, ping
+    embed_text_async, embed_batch_async, rerank, rerank_async, ping,
+    embed_query, embed_query_async (search side: QUERY_INSTRUCTION + text)
 
 Runtime (the memory_service path) talks to whatever embedding server
 EMBED_SERVER_URL points at, local or remote. Bulk re-embed scripts can
@@ -32,8 +33,10 @@ from tools.config import EMBED_SERVER_URL, RERANKER_URL
 logger = logging.getLogger(__name__)
 
 EMBED_DIM = 2560
-EMBED_VERSION = "qwen3-4b-2560"
+EMBED_VERSION = "qwen3-4b-2560-last"
 EMBED_MODEL_NAME = "qwen"
+# The server pools on the last token: queries carry this instruction, stored texts are embedded without it.
+QUERY_INSTRUCTION = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
 
 EMBED_TIMEOUT = float(os.environ.get("EMBED_SERVER_TIMEOUT", "10.0"))
 RERANK_TIMEOUT = float(os.environ.get("RERANKER_TIMEOUT", "30.0"))
@@ -427,6 +430,15 @@ async def embed_long_batch_async(texts: List[str]) -> List[List[float]]:
         if r is None:
             results[i] = await embed_text_async(" ")
     return results  # type: ignore[return-value]
+
+
+def embed_query(text: str) -> List[float]:
+    """Search-side vector: the query instruction, then the text."""
+    return embed_long_text(QUERY_INSTRUCTION + (text if isinstance(text, str) else str(text or "")))
+
+
+async def embed_query_async(text: str) -> List[float]:
+    return await embed_long_text_async(QUERY_INSTRUCTION + (text if isinstance(text, str) else str(text or "")))
 
 
 # Legacy helpers some callers expect (safe no-ops)

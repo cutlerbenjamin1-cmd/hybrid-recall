@@ -3,16 +3,15 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A local, self-hosted retrieval stack exposed over the Model Context Protocol
-(MCP). It gives an LLM four tools:
+(MCP). It gives an LLM three tools:
 
-- **`sqlite`** - hybrid search over a document corpus you ingest (FTS5 keyword +
-  semantic embeddings, fused with Reciprocal Rank Fusion).
-- **`retrieve`** - one unified search across the knowledge graph, memory, and
-  docs, with KG-powered query expansion and RRF fusion.
+- **`sqlite`** - hybrid search over a document corpus you ingest: FTS5 keyword
+  search plus semantic embeddings, fused with Reciprocal Rank Fusion, with an
+  optional cross-encoder reranker on top.
+- **`retrieve`** - one unified search across memory and docs, fused with RRF.
 - **`memory`** - a key/value store for cross-session notes with hybrid
   (semantic + BM25 keyword) search (store / append / replace-section / search /
   get / list).
-- **`kg`** - an entity-relationship knowledge graph with hybrid search.
 
 Everything runs on your machine. The only external dependency is an
 OpenAI-compatible embedding server (a small `llama-server` process), and an
@@ -24,18 +23,17 @@ optional reranker. Nothing is sent to a third party.
   MCP client (Claude Desktop, etc.)
         |  stdio (JSON-RPC)
         v
-  server.py  ->  sqlite / retrieve / memory / kg tools
-        |                 |                |
-        |                 |                +--> memory daemon (TCP :8767)
-        |                 +--> knowledge_graph.jsonl
-        +--> docs.db (FTS5 + 2560-d embeddings) + embed_cache (mmap)
+  server.py  ->  sqlite / retrieve / memory tools
+        |                 |
+        |                 +--> memory daemon (TCP :8767)
+        +--> docs.db (documents, chunks, FTS5) + docs_vectors/ (one vector per chunk text)
                           |
                           v
              embedding server (llama-server :8000, Qwen3-Embedding-4B)
 ```
 
-The docs corpus, memory, and knowledge graph all embed through the same model,
-so a single `llama-server` covers the whole stack.
+The docs corpus and memory embed through the same model, so a single
+`llama-server` covers the whole stack.
 
 ## Requirements
 
@@ -67,10 +65,13 @@ python scripts/ingest_docs.py --source ./corpus     # ./corpus has sample docs
 
 # 7. Embed the chunks (talks to the embedding server from step 3)
 python scripts/embed_docs.py
-
-# 8. (optional) Prebuild the mmap vector cache for instant search
-python scripts/rebuild_mmap_cache.py
 ```
+
+Steps 6 and 7 are also how you keep the index current: run them again after the
+folder changes. Only new and changed files are re-chunked, and only chunk texts
+that have no vector yet are embedded. One database mirrors one folder, so files
+that are gone from `--source` are dropped from the index (`--dry-run` shows what a
+run would do). Restart the MCP server afterwards so it picks up the new vectors.
 
 Then point your MCP client at `server.py` (see `example_config.json`):
 
@@ -95,35 +96,97 @@ variables or a `.env` file (see `.env.example`). The important ones:
 | `EMBED_SERVER_URL` | `http://127.0.0.1:8000/v1/embeddings` | embedding endpoint |
 | `RERANKER_URL` | `http://127.0.0.1:8001/v1/rerank` | reranker (optional) |
 | `MEMORY_SERVICE_PORT` | `8767` | memory daemon port |
-| `KNOWLEDGE_GRAPH_PATH` | `./data/knowledge_graph.jsonl` | KG storage |
 | `DOCS_DB_PATH` | `./data/docs.db` | docs corpus DB |
+| `DOCS_VECTOR_DIR` | `./data/docs_vectors` | docs vector store |
+| `DOCS_SOURCE_DIR` | `./corpus` | folder that `ingest_docs.py` indexes |
 
 To run the models on a different machine, point `EMBED_SERVER_URL` /
 `RERANKER_URL` at that host. The tools do not care where the servers live.
 
+## How the docs index works
+
+- **Chunks** follow the document: headings, paragraphs, tables and code blocks
+  are kept whole where they fit, up to 512 tokens, without overlap. Each chunk
+  knows its heading path. Code, config and JSON files are cut at line ends.
+- **Keyword search** is FTS5 with stemming over the chunk text, its heading path
+  and the file's folder and name; the last two count three times as much. In a
+  large corpus, query words that occur in more than a tenth of all chunks are
+  left out.
+- **Vectors** are stored once per distinct chunk text as float16 on disk, with
+  their sign bits in RAM. A search ranks every chunk by Hamming distance on the
+  sign bits and rescores the best 1,000 against the real vectors, so 4 million
+  chunks need 1.3 GB of RAM instead of 21 GB.
+- **`docs_hybrid`** runs both searches and fuses them with RRF, both lists counted
+  equally. With `rerank=true` the reranker reads 20 keyword and 10 vector
+  candidates instead, each with its source and heading path in front of the whole
+  chunk, and its order is the result.
+- **Quoted phrases**: `docs_search` treats a `"quoted phrase"` as required and
+  returns only chunks that hold those words in that order (matched by stem);
+  `total_matches` says how many there are. `docs_hybrid` only prefers such
+  chunks: they lead its keyword list, and nothing is dropped for lacking the
+  phrase.
+- **When a part fails** (no embedding server, no reranker), `docs_hybrid` still
+  answers from what is left and names the failed part in a `degraded` field.
+- **Results** carry `chunk_id` and `chunk_idx`, so `docs_context` can open the
+  chunks around a hit. `docs_hybrid` also says which search found each result
+  (`found_by`) and gives its `similarity` and `rerank_score`. `docs_stats` lists
+  the sources and doc types of the index; a `source` or `doc_type` filter that
+  no document has is an error that lists the valid values. `docs_search` shows
+  a long chunk as a 1,000-character preview, cut from its start or from just
+  before a required phrase that lies further in.
+- **Copies**: two `docs_hybrid` candidates from different files that hold the
+  same text count as one result, and the kept one lists the other paths in
+  `also_in`. "The same text" means vectors at 0.97 or closer with four fifths
+  of the wording shared. For a second copy of a file, whose chunk boundaries
+  drift, 0.80 and half are enough; a second copy is a file with the same name
+  and either the same top heading or a name that is a title of its own (20
+  characters or more, with spaces), unlike `index` or `README`.
+- **Hide-list (optional)**: a `hidden_rows.npy` beside the vector store names
+  vector rows that every search leaves out unless `include_hidden` is set. It
+  is meant for chunks that match well and say nothing, such as reference
+  lists. The `hidden_rows.json` next to it holds `rows` (how many),
+  `store_rows`, `fingerprint` (SHA-1 of the first MiB of `vectors.f16`) and a
+  `label` used in messages. Without the two files nothing is hidden.
+
 ## Reranking
 
 Reranking is optional and off by default. Every search works without it and
-falls back to bi-encoder order if the reranker is not running. To enable it,
+falls back to the fused order if the reranker is not running. To enable it,
 start the reranker (`scripts/start_reranker`) and pass `rerank=true` on a call.
+If you have the VRAM, do: on our labelled set it put clearly more of the answering
+text at the top of the results (see [`benchmark.md`](benchmark.md)).
+
+## Upgrading from 0.1
+
+0.2 cuts and embeds text differently, so a 0.1 index cannot be carried over:
+
+1. Restart the embedding server with the current start script. It now runs
+   `--pooling last`; 0.1 used mean pooling, and vectors from the two do not mix.
+2. Delete `data/docs.db` and `data/embed_cache/`, then run quickstart steps 5 to 7.
+3. Stop the memory daemon, run `python scripts/reembed_memory.py`, and start it
+   again. Your notes stay as they are; only their vectors are replaced.
+
+The knowledge graph tool (`kg`) and the graph part of `retrieve` are gone in
+0.2. `data/knowledge_graph.jsonl` is no longer read.
 
 ## Notes
 
-- The docs corpus, memory store, and knowledge graph are all built from your own
-  data. A fresh clone starts empty.
-- Index-time and query-time embeddings must come from the same model. If you
-  switch embedding models, re-embed the corpus.
-- The memory tool is a small TCP daemon (`scripts/start_memory`); the docs and
-  KG tools run in-process inside the MCP server.
+- The docs corpus and memory store are built from your own data. A fresh clone
+  starts empty.
+- Index-time and query-time embeddings must come from the same model, served the
+  same way. If you switch embedding models or quantization, re-embed.
+- The memory tool is a small TCP daemon (`scripts/start_memory`); the docs tools
+  run in-process inside the MCP server.
 
 ## Benchmarks
 
-The design choices here (Qwen3-4B bi-encoder, cross-encoder reranking off by
-default, RRF fusion, BGE-reranker-v2-m3) are backed by real measurements: recall
-suites, a 10-strategy fusion A/B, reranker and embedding model bake-offs, and
-latency profiles. See [`benchmark.md`](benchmark.md). Short version: real
-embeddings + reranking moved retrieval MRR from 0.36 to 0.77 on a 32-query suite,
-and plain reranking beat every fancy fusion scheme tried against it.
+The design choices here are backed by measurements: a labelled docs evaluation
+(592 queries over 4 million chunks), recall suites, a fusion A/B, reranker and
+embedding model bake-offs, and latency profiles. See [`benchmark.md`](benchmark.md).
+Short version for the docs pipeline, against 0.1 with its search bugs already
+fixed: the source document comes back first for 81% of questions instead of 67%,
+and the share of the answering text inside the first 4,000 returned characters
+rose from 52% to 84%.
 
 ## License
 
