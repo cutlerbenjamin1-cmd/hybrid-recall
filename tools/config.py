@@ -10,7 +10,7 @@ import os
 import re
 
 # =============================================================================
-# Service endpoints (single source of truth; override via env / .env)
+# Service endpoints (single source of truth; override via environment variables)
 #
 # Both are OpenAI-compatible HTTP services:
 #   EMBED_SERVER_URL - embedding server (llama-server w/ Qwen3-Embedding-4B, 2560-d)

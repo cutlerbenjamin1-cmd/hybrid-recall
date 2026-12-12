@@ -93,13 +93,15 @@ Then point your MCP client at `server.py` (see `example_config.json`):
 ## Configuration
 
 All settings have sane localhost defaults; override them with environment
-variables or a `.env` file (see `.env.example`). The important ones:
+variables (`.env.example` lists them all). Nothing reads a `.env` file: export
+the variables in your shell, or set them in the `env` block of your MCP client
+config (see `example_config.json`). The important ones:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `EMBED_SERVER_URL` | `http://127.0.0.1:8000/v1/embeddings` | embedding endpoint |
 | `RERANKER_URL` | `http://127.0.0.1:8001/v1/rerank` | reranker (optional) |
-| `MEMORY_SERVICE_PORT` | `8767` | memory daemon port |
+| `MEMORY_SERVICE_PORT` | `8767` | memory daemon port (read by both the daemon and the MCP server) |
 | `DOCS_DB_PATH` | `./data/docs.db` | docs corpus DB |
 | `DOCS_VECTOR_DIR` | `./data/docs_vectors` | docs vector store |
 | `DOCS_SOURCE_DIR` | `./corpus` | folder that `ingest_docs.py` indexes |

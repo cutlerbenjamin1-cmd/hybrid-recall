@@ -38,7 +38,7 @@ def main() -> int:
                     help="memory store file (default: MEMORY_AUTO_SAVE_PATH or data/memory_autosave.json)")
     ap.add_argument("--dry-run", action="store_true", help="embed and compare, write nothing")
     args = ap.parse_args()
-    port = int(os.environ.get("MEMORY_PORT", "8767"))
+    port = int(os.environ.get("MEMORY_SERVICE_PORT", "8767"))
 
     if not args.store.exists():
         print(f"{args.store} does not exist; nothing to re-embed")

@@ -23,8 +23,9 @@ __version__ = "0.9.1"
 # ============================================================
 
 HOST = "127.0.0.1"
-# Default TCP port for the memory service (override with MEMORY_PORT)
-PORT = int(os.getenv("MEMORY_PORT", "8767"))
+# Default TCP port for the memory service (override with MEMORY_SERVICE_PORT,
+# the same variable the client in tools/memory/engine.py reads)
+PORT = int(os.getenv("MEMORY_SERVICE_PORT", "8767"))
 
 # --- Auto-save / Flush Configuration ---
 AUTO_SAVE_ENABLED = os.getenv("MEMORY_AUTO_SAVE_ENABLED", "true").lower() == "true"
@@ -2745,7 +2746,11 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="hybrid-recall memory service - TCP backend for memory storage and retrieval")
+    parser = argparse.ArgumentParser(
+        description="hybrid-recall memory service - TCP backend for memory storage and retrieval",
+        epilog="Listens on 127.0.0.1:MEMORY_SERVICE_PORT (default 8767); the MCP server reads the same variable. "
+               "The store file is MEMORY_AUTO_SAVE_PATH (default data/memory_autosave.json).",
+    )
     args = parser.parse_args()
 
     try:

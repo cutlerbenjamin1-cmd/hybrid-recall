@@ -6,7 +6,8 @@ Both are served locally over HTTP by `llama-server` from
 the GGUF files into this folder.
 
 The whole stack talks to these over OpenAI-compatible HTTP, so you can point it at
-any server (local or remote) via `EMBED_SERVER_URL` / `RERANKER_URL` in `.env`.
+any server (local or remote) via the `EMBED_SERVER_URL` / `RERANKER_URL` environment
+variables.
 
 ## 1. Embedding model (required)
 
