@@ -52,6 +52,14 @@ EXCLUDE_EXTENSIONS = {
     ".pdf",
 }
 EXCLUDE_DIRS = {"__pycache__", ".git", "node_modules", ".venv"}
+# A markdown or text file smaller than STUB_BYTES is indexed only when it holds STUB_MIN_WORDS words besides its
+# headings: a page that is only a title would match its own name and say nothing. Larger files are always indexed.
+STUB_BYTES = 400
+STUB_MIN_WORDS = 3
+STUB_TYPES = {"markdown", "text"}
+HEADING_LINE_RE = re.compile(r"^(#{1,6})[ \t]+(.+)$", re.MULTILINE)
+LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+WORD_RE = re.compile(r"[^\W\d_]{3,}")  # three or more letters in any script
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -422,13 +430,20 @@ def corpus_files(root: Path) -> dict:
             if doc_type == "unknown":
                 continue
             try:
-                if path.stat().st_size == 0:
+                size = path.stat().st_size
+                if size == 0 or (size < STUB_BYTES and doc_type in STUB_TYPES and is_stub(path)):
                     continue
             except OSError:
                 continue
             rel = path.relative_to(base).as_posix()
             files[os.path.normpath(rel)] = (rel, doc_type, source)
     return files
+
+
+def is_stub(path: Path) -> bool:
+    """Fewer than STUB_MIN_WORDS words of three letters or more outside the heading lines, a link counting as its text."""
+    body = LINK_RE.sub(r"\1", HEADING_LINE_RE.sub("", read_text(path)))
+    return len(WORD_RE.findall(body)) < STUB_MIN_WORDS
 
 
 def document_text(path: Path, doc_type: str) -> tuple:

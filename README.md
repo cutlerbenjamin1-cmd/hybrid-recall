@@ -116,6 +116,10 @@ To run the models on a different machine, point `EMBED_SERVER_URL` /
 - **Chunks** follow the document: headings, paragraphs, tables and code blocks
   are kept whole where they fit, up to 512 tokens, without overlap. Each chunk
   knows its heading path. Code, config and JSON files are cut at line ends.
+- **Small files**: a markdown or text file under 400 bytes is indexed only if it
+  has at least three words of three or more letters outside its heading lines
+  (a link counts as its text), so a page that is only a title stays out. Any
+  other file is indexed unless it is empty.
 - **Keyword search** is FTS5 with stemming over the chunk text, its heading path
   and the file's folder and name; the last two count three times as much. In a
   large corpus, query words that occur in more than a tenth of all chunks are
