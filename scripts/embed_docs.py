@@ -26,8 +26,10 @@ def main() -> int:
                     help="vector store folder (default: DOCS_VECTOR_DIR or data/docs_vectors)")
     ap.add_argument("--url", default=docs_index.EMBED_SERVER_URL, help="embeddings endpoint (default: EMBED_SERVER_URL)")
     ap.add_argument("--batch", type=int, default=32, help="chunk texts per request")
+    ap.add_argument("--in-flight", type=int, default=2,
+                    help="requests sent at once (default: 2; a server on another machine may keep up with more)")
     args = ap.parse_args()
-    return docs_index.embed_pending(args.db, args.store, args.url, args.batch)
+    return docs_index.embed_pending(args.db, args.store, args.url, args.batch, args.in_flight)
 
 
 if __name__ == "__main__":

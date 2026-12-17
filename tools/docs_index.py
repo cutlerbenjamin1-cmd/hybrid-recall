@@ -708,7 +708,7 @@ def write_meta(store: Path, rows: int, dim: int) -> None:
 
 
 def embed_pending(db_path: Path = DOCS_DB_PATH, store: Path = DOCS_VECTOR_DIR, url: str = EMBED_SERVER_URL,
-                  batch: int = 32) -> int:
+                  batch: int = 32, in_flight: int = 2) -> int:
     """Embed every chunk text that has no vector yet and append it to the store. Returns a process exit code."""
     if not db_path.exists():
         print(f"{db_path} does not exist; run scripts/ingest_docs.py first")
@@ -721,7 +721,7 @@ def embed_pending(db_path: Path = DOCS_DB_PATH, store: Path = DOCS_VECTOR_DIR, u
         if top < have:
             print(f"nothing to embed: the store holds {have} rows, the highest row in use is {top}")
             return 0
-        client = EmbedClient(url, batch)
+        client = EmbedClient(url, batch, in_flight)
         dim = check_server(client)
         if meta and int(meta["dim"]) != dim:
             raise SystemExit(f"{url} returns {dim}-d vectors, the store holds {meta['dim']}-d ones")
