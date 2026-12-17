@@ -77,6 +77,14 @@ that have no vector yet are embedded. One database mirrors one folder, so files
 that are gone from `--source` are dropped from the index (`--dry-run` shows what a
 run would do). Restart the MCP server afterwards so it picks up the new vectors.
 
+A sync keeps the vectors of replaced and deleted chunk texts, so a text that
+comes back does not have to be embedded again. Searches skip those rows, but
+they still take disk space and RAM. To drop them, stop the MCP server and run
+`python scripts/compact_docs.py` (`--dry-run` says how many rows would go). On
+Windows and Linux it refuses to run while a server has the store open. The old
+database and store stay in `backups/docs_precompact_<time>/` next to the vector
+store until you delete them.
+
 Then point your MCP client at `server.py` (see `example_config.json`):
 
 ```json

@@ -6,6 +6,7 @@ docs_vectors/ (one vector per distinct chunk text).
 
     sync()            re-chunk new and changed files, drop removed ones
     embed_pending()   embed the chunk texts that have no vector yet
+    compact()         drop the vectors no chunk uses any more and renumber the rest
 """
 
 import base64
@@ -14,6 +15,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -24,7 +26,8 @@ import httpx
 import numpy as np
 
 from tools.config import EMBED_SERVER_URL
-from tools.sqlite import DOCS_DB_PATH, DOCS_VECTOR_DIR, DocsVectorStore, _source_label
+from tools.sqlite import (DOCS_DB_PATH, DOCS_HIDDEN_FILE, DOCS_VECTOR_DIR, DocsVectorStore, _docs_store_fingerprint,
+                          _source_label)
 
 CHUNK_TOKENS = 512
 MIN_CHUNK_TOKENS = 100  # smaller pieces join a neighbour
@@ -777,4 +780,242 @@ def embed_pending(db_path: Path = DOCS_DB_PATH, store: Path = DOCS_VECTOR_DIR, u
     finally:
         con.close()
     print(f"vector store {store} now holds {store_meta(store)['rows']} rows")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Compaction
+# ---------------------------------------------------------------------------
+
+def _size(n: float) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def used_rows(con: sqlite3.Connection) -> np.ndarray:
+    """Sorted vector rows that chunks hold."""
+    cursor = con.execute("SELECT DISTINCT vector_row FROM chunks WHERE vector_row IS NOT NULL ORDER BY vector_row")
+    parts = []
+    while batch := cursor.fetchmany(500_000):
+        parts.append(np.fromiter((r[0] for r in batch), dtype=np.int64, count=len(batch)))
+    return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+
+def store_in_use(store: Path):
+    """True while another process has the store open (an MCP server maps it once a vector search has run), False
+    when it is free, None where that cannot be told."""
+    if os.name == "nt":
+        # Windows refuses to rename a folder while a file in it is open or memory-mapped.
+        probe = store.with_name(store.name + ".probe")
+        try:
+            os.replace(store, probe)
+        except OSError:
+            return True
+        os.replace(probe, store)
+        return False
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return None
+    target = str((store / "vectors.f16").resolve())
+    for pid in os.listdir(proc):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(proc / pid / "maps", encoding="utf-8", errors="replace") as f:
+                if any(line.rstrip("\n").endswith(target) for line in f):
+                    return True
+        except OSError:
+            continue  # gone meanwhile, or another user's process
+    return False
+
+
+def write_compacted(store: Path, out: Path, have: int, dim: int, keep: np.ndarray) -> None:
+    """Copy the kept rows of vectors.f16 and signs.u64 into `out`, then compare a sample with the originals."""
+    old_vectors = np.memmap(store / "vectors.f16", dtype=np.float16, mode="r", shape=(have, dim))
+    old_signs = np.memmap(store / "signs.u64", dtype=np.uint64, mode="r", shape=(have, dim // 64))
+    new_vectors = new_signs = None
+    try:
+        with open(out / "vectors.f16", "wb") as vectors_out, open(out / "signs.u64", "wb") as signs_out:
+            for lo in range(0, len(keep), 50_000):
+                rows = keep[lo:lo + 50_000]
+                np.ascontiguousarray(old_vectors[rows]).tofile(vectors_out)
+                np.ascontiguousarray(old_signs[rows]).tofile(signs_out)
+        sample = np.sort(np.random.default_rng(0).choice(len(keep), size=min(5000, len(keep)), replace=False))
+        new_vectors = np.memmap(out / "vectors.f16", dtype=np.float16, mode="r", shape=(len(keep), dim))
+        new_signs = np.memmap(out / "signs.u64", dtype=np.uint64, mode="r", shape=(len(keep), dim // 64))
+        same = (np.array_equal(new_vectors[sample], old_vectors[keep[sample]])
+                and np.array_equal(new_signs[sample], old_signs[keep[sample]]))
+    finally:
+        # Release every mapping: Windows refuses to move or delete a folder whose files are mapped.
+        del old_vectors, old_signs, new_vectors, new_signs
+    if not same:
+        raise RuntimeError("the compacted store does not match the old one on the sampled rows")
+
+
+def remap_hidden(store: Path, out: Path, have: int, keep: np.ndarray) -> str:
+    """Carry the search's hide-list, if there is a valid one, over to the new row numbers."""
+    path = store / DOCS_HIDDEN_FILE
+    if not path.exists():
+        return "no hide-list"
+    try:
+        info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        rows = np.load(path).astype(np.int64)
+        valid = (info.get("fingerprint") == _docs_store_fingerprint(store) and int(info["store_rows"]) <= have
+                 and int(info["rows"]) == len(rows))
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        return f"hide-list not carried over: it could not be read ({err})"
+    if not valid:
+        # Writing a fresh fingerprint would make search trust a list that belongs to other vectors.
+        return "hide-list not carried over: it was built for other vectors, so searches ignored it already"
+    at = np.searchsorted(keep, rows)
+    found = (at < len(keep)) & (keep[np.minimum(at, len(keep) - 1)] == rows)
+    info.update(rows=int(found.sum()), store_rows=len(keep), fingerprint=_docs_store_fingerprint(out),
+                remapped=time.strftime("%Y-%m-%d %H:%M:%S"))
+    with open(out / DOCS_HIDDEN_FILE, "wb") as f:
+        np.save(f, at[found].astype(np.int32))
+    (out / DOCS_HIDDEN_FILE).with_suffix(".json").write_text(json.dumps(info, indent=1), encoding="utf-8")
+    return f"hide-list {len(rows)} -> {int(found.sum())} rows"
+
+
+def renumber(con: sqlite3.Connection, keep: np.ndarray) -> None:
+    """Move chunks and bodies from their old vector rows to their positions in `keep`, in one transaction."""
+    trigger = con.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_au'").fetchone()
+    # sqlite3 does not open a transaction for DDL by itself; without this the trigger would not come back on a rollback.
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        con.execute("CREATE TEMP TABLE remap (old INTEGER PRIMARY KEY, new INTEGER NOT NULL)")
+        con.executemany("INSERT INTO remap VALUES (?, ?)", zip(keep.tolist(), range(len(keep))))
+        if trigger:
+            # The update trigger would re-index the text of every chunk although only its vector row changes.
+            con.execute("DROP TRIGGER chunks_au")
+        con.execute("DELETE FROM bodies WHERE vector_row NOT IN (SELECT old FROM remap)")
+        for table in ("chunks", "bodies"):
+            con.execute(f"UPDATE {table} SET vector_row = (SELECT new FROM remap WHERE old = {table}.vector_row) "
+                        "WHERE vector_row IN (SELECT old FROM remap WHERE new != old)")
+        if trigger:
+            con.execute(trigger[0])
+        top, distinct = con.execute("SELECT COALESCE(MAX(vector_row), -1), COUNT(DISTINCT vector_row) FROM chunks").fetchone()
+        # sync hands out MAX(bodies.vector_row) + 1 next: it has to be the first row after the compacted store.
+        texts_top = con.execute("SELECT COALESCE(MAX(vector_row), -1) FROM bodies").fetchone()[0]
+        if top != len(keep) - 1 or distinct != len(keep) or texts_top != len(keep) - 1:
+            raise RuntimeError(f"renumbering check failed: chunks use rows up to {top} ({distinct} distinct), "
+                               f"text hashes up to {texts_top}, expected {len(keep) - 1}")
+        con.execute("DROP TABLE remap")
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+
+
+def compact(db_path: Path = DOCS_DB_PATH, store: Path = DOCS_VECTOR_DIR, dry_run: bool = False) -> int:
+    """Rewrite the vector store with only the rows chunks use and renumber the database to match. The old database
+    and store are kept in backups/docs_precompact_<time>/ beside the store. Returns a process exit code."""
+    started = time.monotonic()
+    if not db_path.exists():
+        print(f"{db_path} does not exist; nothing to compact")
+        return 1
+    meta = store_meta(store)
+    if not meta:
+        print(f"no vector store in {store}; nothing to compact")
+        return 1
+    have, dim = int(meta["rows"]), int(meta["dim"])
+    tmp = store.with_name(store.name + ".compact")
+    backups = store.parent / "backups"
+    if tmp.exists():
+        print(f"{tmp} is left from an interrupted compaction: read state.json in the newest "
+              f"{backups / 'docs_precompact_*'} folder before running again")
+        return 1
+    if dry_run:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        require_current(con, db_path)
+    else:
+        con = open_db(db_path)
+    try:
+        top = con.execute("SELECT COALESCE(MAX(vector_row), -1) FROM chunks").fetchone()[0]
+        if top >= have:
+            print(f"rows {have}..{top} have no vectors yet: run scripts/embed_docs.py first")
+            return 1
+        keep = used_rows(con)
+        drop = have - len(keep)
+        print(f"vector store {have} rows: {len(keep)} used, {drop} unused ({_size(drop * dim * 2)} on disk, "
+              f"{_size(drop * dim / 8)} of sign bits in RAM)", flush=True)
+        if dry_run or drop == 0:
+            return 0
+        if not len(keep):
+            print(f"no chunk uses a vector: delete {store} instead and run scripts/embed_docs.py after the next ingest")
+            return 1
+        busy = store_in_use(store)
+        if busy:
+            print(f"{store} is in use: stop the MCP server (it keeps the store open once a vector search has run), "
+                  "then run this again")
+            return 1
+        if busy is None:
+            print("  this system cannot tell whether a server has the store open: make sure the MCP server is stopped")
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup, n = backups / f"docs_precompact_{stamp}", 1
+        while backup.exists():  # a second run within the same second
+            backup, n = backups / f"docs_precompact_{stamp}_{n}", n + 1
+        backup.mkdir(parents=True)
+        state = {"store": str(store), "new_store": str(tmp), "db": str(db_path), "rows_before": have,
+                 "rows_after": len(keep)}
+
+        def step(name: str) -> None:
+            state["step"] = name
+            (backup / "state.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+            print(f"  {name} ({time.monotonic() - started:.0f}s)", flush=True)
+
+        try:
+            step("writing the compacted store")
+            tmp.mkdir()
+            write_compacted(store, tmp, have, dim, keep)
+            print(f"  {remap_hidden(store, tmp, have, keep)}", flush=True)
+            write_meta(tmp, len(keep), dim)
+            step("backing up the database")
+            copy = sqlite3.connect(str(backup / db_path.name))
+            try:
+                con.backup(copy)
+            finally:
+                copy.close()
+            step("moving the old store into the backup folder")
+            os.replace(store, backup / store.name)
+        except BaseException as err:
+            # Nothing has changed yet: the store is still in place and the database untouched.
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not (backup / store.name).exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            print(f"stopped, nothing changed: {type(err).__name__}: {err}")
+            if isinstance(err, OSError):
+                print("  (a server may have opened the store meanwhile: stop it and run this again)")
+            if not isinstance(err, Exception):
+                raise
+            return 1
+
+        step("renumbering the database (the old store is in the backup folder)")
+        try:
+            renumber(con, keep)
+        except BaseException as err:
+            os.replace(backup / store.name, store)
+            shutil.rmtree(tmp, ignore_errors=True)
+            step(f"stopped: renumbering failed and was rolled back; the old store is back in place ({err})")
+            if not isinstance(err, Exception):
+                raise
+            return 1
+        step("moving the new store in (the database is renumbered)")
+        try:
+            os.replace(tmp, store)
+        except OSError as err:
+            step(f"the database is renumbered but {tmp} could not be renamed to {store} ({err}): rename it by hand")
+            return 1
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        step("done")
+    finally:
+        con.close()
+    print(f"compacted: {have} -> {len(keep)} rows in {time.monotonic() - started:.0f}s. The old database and store "
+          f"are in {backup}: delete that folder once searches look right. Start the MCP server again.")
     return 0
