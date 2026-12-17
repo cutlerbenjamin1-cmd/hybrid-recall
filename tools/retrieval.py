@@ -31,6 +31,7 @@ DEFAULT_RERANK_TOP_N = 20  # Candidates to fetch before reranking
 from tools.config import (
     RRF_K,
     RERANKER_URL,
+    RERANK_BY_DEFAULT,
     SEMANTIC_THRESHOLD,
     MAGNET_PATH_PATTERNS,
     MAGNET_ALLOW_TRIGGERS,
@@ -359,7 +360,7 @@ async def retrieve(
     doc_type: str = None,
     doc_source: str = None,
     compact: bool = True,
-    rerank: bool = False,
+    rerank: bool = RERANK_BY_DEFAULT,
     rerank_top_n: int = DEFAULT_RERANK_TOP_N
 ) -> Dict[str, Any]:
     """
@@ -380,7 +381,7 @@ async def retrieve(
         doc_type: Filter docs by type (markdown, json, code, etc.)
         doc_source: Filter docs by source (github, arxiv, devdocs, etc.)
         compact: Low token mode - shorter snippets (default: True)
-        rerank: Use cross-encoder reranking for better relevance (default: False, optional)
+        rerank: Use cross-encoder reranking for better relevance (default: RERANK_BY_DEFAULT, off unless set)
         rerank_top_n: Candidates to fetch before reranking (default: 20)
     
     Returns:

@@ -14,11 +14,12 @@ from itertools import zip_longest
 import numpy as np
 import httpx
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 import sys
 
 # Import canonical embeddings (fallback only; primary path is _embed_sync below)
 from tools.memory.qwen_client import embed_text_np, EMBED_DIM, QUERY_INSTRUCTION
-from tools.config import EMBED_SERVER_URL, RERANKER_URL
+from tools.config import EMBED_SERVER_URL, RERANKER_URL, RERANK_BY_DEFAULT
 
 # --------------------------------------------------------
 # Embedding Server Configuration
@@ -93,6 +94,7 @@ MAX_SQL_LENGTH = 10_000          # characters
 MAX_RESULT_ROWS = 1_000          # rows returned from SELECT
 MAX_DB_SIZE_BYTES = None  # No limit (was 50 MB)
 CATALOG_TTL = 300  # seconds
+SQLITE_READ_ONLY = os.environ.get("SQLITE_READ_ONLY", "").strip().lower() in ("1", "true", "yes")  # exec refuses write=true; connections open mode=ro
 
 READ_KEYWORDS = {"SELECT", "WITH", "PRAGMA", "EXPLAIN"}
 WRITE_KEYWORDS = {
@@ -181,7 +183,10 @@ class SQLitePool:
                 if len(self._pool) >= self._max_size:
                     _, old_conn = self._pool.popitem()
                     await old_conn.close()
-                conn = await aiosqlite.connect(db_path)
+                if SQLITE_READ_ONLY and not db_path.startswith((":memory:", "file:")):
+                    conn = await aiosqlite.connect(f"file:{quote(Path(db_path).as_posix(), safe='/:')}?mode=ro", uri=True)
+                else:
+                    conn = await aiosqlite.connect(db_path)
                 await conn.execute("PRAGMA busy_timeout = 3000")
                 self._pool[db_path] = conn
             return self._pool[db_path]
@@ -468,6 +473,9 @@ async def _build_catalog(sqlite_file: str, metadata_text: str | None):
 # --------------------------------------------------------
 
 async def _run_sql(sqlite_file: str, sql: str, params: dict | None, write: bool):
+
+    if SQLITE_READ_ONLY and write:
+        return {"success": False, "error": "This server is read-only (SQLITE_READ_ONLY is set): write=true is refused."}
 
     # Sanitization & resource limits
     san = _sanitize_sql(sql, write)
@@ -2003,7 +2011,7 @@ async def sqlite(command: str,
             source=params.get("source") if params else None,
             limit=params.get("limit", 10) if params else 10,
             threshold=params.get("threshold", DOCS_SEMANTIC_THRESHOLD) if params else DOCS_SEMANTIC_THRESHOLD,
-            rerank=params.get("rerank", False) if params else False,
+            rerank=params.get("rerank", RERANK_BY_DEFAULT) if params else RERANK_BY_DEFAULT,
             rerank_top_n=params.get("rerank_top_n", DOCS_RERANK_POOL) if params else DOCS_RERANK_POOL,
             include_hidden=bool(params.get("include_hidden")) if params else False
         )
@@ -2074,7 +2082,8 @@ async def sqlite(command: str,
                 # Then try full relative path under BASE_DIR
                 candidate = BASE_DIR / sqlite_file
             db_path = candidate
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not SQLITE_READ_ONLY:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_path = str(db_path.resolve())
 
     sqlite_file = resolved_path

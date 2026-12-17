@@ -15,11 +15,14 @@ import re
 # Both are OpenAI-compatible HTTP services:
 #   EMBED_SERVER_URL - embedding server (llama-server w/ Qwen3-Embedding-4B, 2560-d)
 #   RERANKER_URL     - reranker (BGE cross-encoder). Only hit when a caller opts
-#                      into reranking; a reranker is NOT required to run.
+#                      into reranking (or RERANK_BY_DEFAULT is set); a reranker
+#                      is NOT required to run.
 # Defaults are localhost so the whole stack runs on one machine out of the box.
 # =============================================================================
 EMBED_SERVER_URL = os.environ.get("EMBED_SERVER_URL", "http://127.0.0.1:8000/v1/embeddings")
 RERANKER_URL = os.environ.get("RERANKER_URL", "http://127.0.0.1:8001/v1/rerank")
+# Default of the rerank option of docs_hybrid, retrieve and memory search; off so the stack runs on one model.
+RERANK_BY_DEFAULT = os.environ.get("RERANK_BY_DEFAULT", "").strip().lower() in ("1", "true", "yes")
 
 # RRF fusion constant for hybrid search
 RRF_K = 60

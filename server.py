@@ -70,6 +70,9 @@ _RP.cancel = _safe_cancel
 from tools.sqlite import sqlite
 from tools.retrieval import retrieve
 from tools.memory import ops
+from tools.config import RERANK_BY_DEFAULT
+
+_RERANK_DEFAULT = "true" if RERANK_BY_DEFAULT else "false"
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG if DEBUG_MODE else logging.INFO)
@@ -262,7 +265,7 @@ async def memory_unified(
     sort_by: str = "",
     tags: list = None,
     prefix: str = "",
-    rerank: bool = False,
+    rerank: bool = RERANK_BY_DEFAULT,
     offset: int = 0,
     max_chars: int = 0,
     separator: str = "\n\n",
@@ -398,7 +401,9 @@ _TOOL_REGISTRY.register(
         "SQLite database operations + document-corpus search. Commands: catalog, exec, list_databases, open_database, health_check, docs_search, docs_semantic_search, docs_hybrid, docs_full, docs_context, docs_search_in_doc, docs_stats. "
         "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. A \"quoted phrase\" is required: only chunks with those words in that order (matched by word stem) come back, none if no chunk has it. Returns total_matches (matching chunks, counted up to 10000). A required phrase found in over 10% of all chunks (\"of the\") is not ranked: chunks that also hold another query word come first, the rest in index order with score null (a note says so). A long chunk is shown as a 1,000-character preview: from its start, or from just before the required phrase when that lies further in (it then opens with '...'). "
         "**docs_semantic_search**: Embedding similarity search over docs. Use for general queries. "
-        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its similarity when the vector search found it and its rerank_score when reranked; the same text found in several documents is one result, with the other paths in also_in. "
+        "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. "
+        f"rerank defaults to {_RERANK_DEFAULT} on this server. "
+        "Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its similarity when the vector search found it and its rerank_score when reranked; the same text found in several documents is one result, with the other paths in also_in. "
         "**docs_full**: Retrieve complete document by exact path. Use sql param with path from search results. Wildcard % optional for fuzzy match. "
         "**docs_context**: Expand around a chunk - params: {chunk_id, before, after}. "
         "**docs_search_in_doc**: Hybrid search within a specific document - params: {query, limit, threshold}. sql=path. Returns chunk positions. "
@@ -442,7 +447,7 @@ _TOOL_REGISTRY.register(
             "doc_type": {"type": "string", "description": "Filter docs by type (markdown, json, code, etc.)"},
             "doc_source": {"type": "string", "description": "Filter docs by source (github, arxiv, devdocs, etc.)"},
             "compact": {"type": "boolean", "description": "Low token mode: shorter snippets (200 chars). Default: true. Set false for full content (500 chars)."},
-            "rerank": {"type": "boolean", "description": "Use cross-encoder reranking for better relevance (default: false). Requires a running reranker."},
+            "rerank": {"type": "boolean", "description": f"Use cross-encoder reranking for better relevance (default: {_RERANK_DEFAULT}). Requires a running reranker."},
             "rerank_top_n": {"type": "integer", "description": "Candidates to fetch before reranking (default: 20). Only used if rerank=true."}
         },
         "required": ["query"]
@@ -534,7 +539,7 @@ _TOOL_REGISTRY.register(
             },
             "rerank": {
                 "type": "boolean",
-                "description": "For search: reorder results with the cross-encoder reranker (default: false). Requires a running reranker; falls back to fused order with a rerank_error field if it is down."
+                "description": f"For search: reorder results with the cross-encoder reranker (default: {_RERANK_DEFAULT}). Requires a running reranker; falls back to fused order with a rerank_error field if it is down."
             },
             "tags": {
                 "type": "array",

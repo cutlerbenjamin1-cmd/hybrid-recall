@@ -101,9 +101,11 @@ config (see `example_config.json`). The important ones:
 |----------|---------|---------|
 | `EMBED_SERVER_URL` | `http://127.0.0.1:8000/v1/embeddings` | embedding endpoint |
 | `RERANKER_URL` | `http://127.0.0.1:8001/v1/rerank` | reranker (optional) |
+| `RERANK_BY_DEFAULT` | off | `1` makes `rerank` default to true in every tool |
 | `MEMORY_SERVICE_PORT` | `8767` | memory daemon port (read by both the daemon and the MCP server) |
 | `DOCS_DB_PATH` | `./data/docs.db` | docs corpus DB |
 | `DOCS_VECTOR_DIR` | `./data/docs_vectors` | docs vector store |
+| `SQLITE_READ_ONLY` | off | `1` opens every database read-only and refuses `write=true` |
 | `DOCS_SOURCE_DIR` | `./corpus` | folder that `ingest_docs.py` indexes |
 
 To run the models on a different machine, point `EMBED_SERVER_URL` /
@@ -162,7 +164,8 @@ To run the models on a different machine, point `EMBED_SERVER_URL` /
 
 Reranking is optional and off by default. Every search works without it and
 falls back to the fused order if the reranker is not running. To enable it,
-start the reranker (`scripts/start_reranker`) and pass `rerank=true` on a call.
+start the reranker (`scripts/start_reranker`) and pass `rerank=true` on a call,
+or set `RERANK_BY_DEFAULT=1` to make it the default.
 If you have the VRAM, do: on our labelled set it put clearly more of the answering
 text at the top of the results (see [`benchmark.md`](benchmark.md)).
 
