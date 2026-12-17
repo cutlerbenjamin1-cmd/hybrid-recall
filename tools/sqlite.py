@@ -10,6 +10,7 @@ import os
 import re
 import hashlib
 import heapq
+import sqlite3
 from itertools import zip_longest
 import numpy as np
 import httpx
@@ -658,6 +659,7 @@ _docs_chunk_total = (0.0, 0)
 _docs_doc_counts = (0.0, {})
 _docs_filter_rows: dict = {}
 _docs_hidden = None  # (mask over vector rows, the hidden rows) once read; False when there is no usable hide-list
+_docs_store_lock = None  # made on first use, inside the running event loop
 
 
 class DocsVectorStore:
@@ -672,6 +674,14 @@ class DocsVectorStore:
         if len(self.signs) != self.rows:
             raise ValueError(f"signs.u64 holds {len(self.signs)} rows, meta.json says {self.rows}")
         self.pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        # Rows no chunk holds any more: a sync leaves the vectors of replaced texts behind until a compaction.
+        self.unused = np.empty(0, dtype=np.int64)
+        self.dead = None
+
+    def set_unused(self, rows: np.ndarray) -> None:
+        self.unused = rows[rows < self.rows]
+        self.dead = np.zeros(self.rows, dtype=bool)
+        self.dead[self.unused] = True
 
     @staticmethod
     def pack(vectors: np.ndarray) -> np.ndarray:
@@ -689,17 +699,22 @@ class DocsVectorStore:
 
     def search(self, query: np.ndarray, k: int, rows=None, shortlist: int = DOCS_SHORTLIST, skip=None) -> tuple:
         """Best k rows by cosine: Hamming distance on sign bits picks the shortlist, the float16 vectors rank it.
-        `rows` limits the search to those rows; `skip` (used when `rows` is None) leaves those rows out."""
+        `rows` limits the search to those rows; `skip` (used when `rows` is None) leaves those rows out. Unused rows
+        are always left out, before the shortlist, so they cannot take its places."""
         qbits = self.pack(query[None, :])
         hidden = 0
         if rows is None:
             dist = self._distances(qbits, self.signs)
-            if skip is not None and len(skip):
-                skip = skip[skip < self.rows]
-                dist[skip] = np.iinfo(np.uint16).max  # further away than any real row
-                hidden = len(skip)
+            far = np.iinfo(np.uint16).max  # further away than any real row (at most dim)
+            for out in (self.unused, skip):
+                if out is not None and len(out):
+                    dist[out[out < self.rows]] = far
+            if len(self.unused) or (skip is not None and len(skip)):
+                hidden = int(np.count_nonzero(dist == far))
         else:
             rows = rows[rows < self.rows]
+            if self.dead is not None:
+                rows = rows[~self.dead[rows]]
             if len(rows) > self.rows // 4:
                 dist = self._distances(qbits, self.signs)[rows]
             else:
@@ -734,23 +749,48 @@ async def _docs_db() -> aiosqlite.Connection:
 
 async def _docs_close() -> None:
     """Release the search connection and the vector store (before the event loop ends, or to pick up new vectors)."""
-    global _docs_conn_task, _docs_store, _docs_store_checked, _docs_hidden
+    global _docs_conn_task, _docs_store, _docs_store_checked, _docs_hidden, _docs_store_lock
     if _docs_conn_task is not None:
         await (await _docs_conn_task).close()
         _docs_conn_task = None
     if _docs_store is not None:
         _docs_store.pool.shutdown(wait=False)
-    _docs_store, _docs_store_checked, _docs_hidden = None, False, None
+    _docs_store, _docs_store_checked, _docs_hidden, _docs_store_lock = None, False, None, None
     _docs_filter_rows.clear()
 
 
 async def _docs_vector_store():
-    global _docs_store, _docs_store_checked
-    if not _docs_store_checked:
-        _docs_store_checked = True
-        if (DOCS_VECTOR_DIR / "meta.json").exists():
-            _docs_store = await asyncio.to_thread(DocsVectorStore, DOCS_VECTOR_DIR)
+    global _docs_store, _docs_store_checked, _docs_store_lock
+    if _docs_store_checked:
+        return _docs_store
+    if _docs_store_lock is None:
+        _docs_store_lock = asyncio.Lock()
+    # Concurrent first calls wait for the one load instead of finding no store.
+    async with _docs_store_lock:
+        if not _docs_store_checked:
+            store = None
+            if (DOCS_VECTOR_DIR / "meta.json").exists():
+                store = await asyncio.to_thread(DocsVectorStore, DOCS_VECTOR_DIR)
+                try:
+                    store.set_unused(await asyncio.to_thread(_docs_read_unused, store.rows))
+                except Exception as e:
+                    logger.warning(f"docs vector store: unused rows not read ({e}); they can take result places")
+            _docs_store, _docs_store_checked = store, True
     return _docs_store
+
+
+def _docs_read_unused(total: int) -> np.ndarray:
+    """Sorted vector rows below `total` that no chunk holds."""
+    con = sqlite3.connect(f"file:{DOCS_DB_PATH.as_posix()}?mode=ro", uri=True)
+    try:
+        cursor = con.execute("SELECT DISTINCT vector_row FROM chunks WHERE vector_row IS NOT NULL")
+        used = np.zeros(total, dtype=bool)
+        while batch := cursor.fetchmany(500_000):
+            rows = np.fromiter((r[0] for r in batch), dtype=np.int64, count=len(batch))
+            used[rows[rows < total]] = True
+    finally:
+        con.close()
+    return np.flatnonzero(~used).astype(np.int64)
 
 
 def _docs_store_fingerprint(directory: Path) -> str:
