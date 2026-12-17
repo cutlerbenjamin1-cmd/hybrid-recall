@@ -181,6 +181,14 @@ or set `RERANK_BY_DEFAULT=1` to make it the default.
 If you have the VRAM, do: on our labelled set it put clearly more of the answering
 text at the top of the results (see [`benchmark.md`](benchmark.md)).
 
+## Upgrading from 0.2
+
+Nothing has to be rebuilt. On the next `python scripts/ingest_docs.py`, markdown
+and text files under 400 bytes that hold only a title leave the index and are
+listed as removed. If they are more than 5% of your documents, the sync stops and
+asks you to run it again with `--force`. After that, `python scripts/compact_docs.py`
+drops the vectors those files and any replaced texts left behind.
+
 ## Upgrading from 0.1
 
 0.2 cuts and embeds text differently, so a 0.1 index cannot be carried over:
