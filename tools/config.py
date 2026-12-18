@@ -9,6 +9,21 @@ that match almost any query.
 import os
 import re
 
+
+def _env_number(name: str, default, kind=float, minimum=None):
+    """A number from the environment, or default when the variable is unset or empty. A value that does not parse,
+    or is below minimum, is an error that names the variable."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = kind(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a valid {kind.__name__}") from None
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name}={raw!r} is below its minimum of {minimum}")
+    return value
+
 # =============================================================================
 # Service endpoints (single source of truth; override via environment variables)
 #
@@ -23,6 +38,11 @@ EMBED_SERVER_URL = os.environ.get("EMBED_SERVER_URL", "http://127.0.0.1:8000/v1/
 RERANKER_URL = os.environ.get("RERANKER_URL", "http://127.0.0.1:8001/v1/rerank")
 # Default of the rerank option of docs_hybrid, retrieve and memory search; off so the stack runs on one model.
 RERANK_BY_DEFAULT = os.environ.get("RERANK_BY_DEFAULT", "").strip().lower() in ("1", "true", "yes")
+
+# docs_search exact: how many chunks that match by word stem are read (in index order) for the literal check.
+DOCS_EXACT_SCAN = _env_number("DOCS_EXACT_SCAN", 10_000, int, minimum=1)
+# docs_search terms: most terms one call may hold.
+DOCS_BATCH_MAX = _env_number("DOCS_BATCH_MAX", 50, int, minimum=1)
 
 # RRF fusion constant for hybrid search
 RRF_K = 60
