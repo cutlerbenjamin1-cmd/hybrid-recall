@@ -39,6 +39,12 @@ RERANKER_URL = os.environ.get("RERANKER_URL", "http://127.0.0.1:8001/v1/rerank")
 # Default of the rerank option of docs_hybrid, retrieve and memory search; off so the stack runs on one model.
 RERANK_BY_DEFAULT = os.environ.get("RERANK_BY_DEFAULT", "").strip().lower() in ("1", "true", "yes")
 
+# docs_hybrid: when the results were reranked and the best rerank_score is below this, a note says the corpus may hold
+# nothing on the question. Set for BGE-reranker-v2-m3: on 54 labelled queries over a 4M-chunk corpus, 0.5 flagged 13
+# of the 21 the corpus could not answer and none of the 33 it answered (lowest 1.04); off-topic look-alikes can score
+# up to about 3, so the note is a hint. Another reranker scores on another scale: recalibrate, or set -1000 to turn the
+# note off.
+DOCS_LOW_RERANK = _env_number("DOCS_LOW_RERANK", 0.5)
 # docs_search exact: how many chunks that match by word stem are read (in index order) for the literal check.
 DOCS_EXACT_SCAN = _env_number("DOCS_EXACT_SCAN", 10_000, int, minimum=1)
 # docs_search terms: most terms one call may hold.

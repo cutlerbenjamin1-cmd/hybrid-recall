@@ -20,7 +20,7 @@ import sys
 
 # Import canonical embeddings (fallback only; primary path is _embed_sync below)
 from tools.memory.qwen_client import embed_text_np, EMBED_DIM, QUERY_INSTRUCTION
-from tools.config import EMBED_SERVER_URL, RERANKER_URL, RERANK_BY_DEFAULT, DOCS_EXACT_SCAN, DOCS_BATCH_MAX
+from tools.config import EMBED_SERVER_URL, RERANKER_URL, RERANK_BY_DEFAULT, DOCS_LOW_RERANK, DOCS_EXACT_SCAN, DOCS_BATCH_MAX
 
 # --------------------------------------------------------
 # Embedding Server Configuration
@@ -630,7 +630,7 @@ DOCS_SHORTLIST = 1000  # sign-bit candidates rescored against the float16 vector
 DOCS_SEMANTIC_THRESHOLD = 0.0  # hybrid search leaves the cut to the reranker
 DOCS_RERANK_POOL = 30  # chunks sent to the reranker by one hybrid search
 DOCS_POOL_KEYWORD_SHARE = 2 / 3  # of that pool: 20 from the keyword list, 10 from the vector list
-# DOCS_EXACT_SCAN (exact) and DOCS_BATCH_MAX (terms) come from tools.config.
+# DOCS_LOW_RERANK (low-confidence note), DOCS_EXACT_SCAN (exact) and DOCS_BATCH_MAX (terms) come from tools.config.
 DOCS_FILTER_CACHE_SIZE = 8
 DOCS_COUNT_MAX = 10_000  # the matches of a keyword search are counted up to here
 DOCS_LIST_FOLDERS = 40  # folder names an unknown path_prefix error lists
@@ -2023,7 +2023,8 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
     that fails is named in `degraded`. Chunks that hold a "quoted phrase" lead the keyword list; nothing is left out
     for lacking it. Chunks on the hide-list are left out unless include_hidden is set. Each result says which search
     found it (found_by) and carries its similarity when the vector search found it, its rerank_score when reranked.
-    path_prefix keeps the documents whose path starts with it."""
+    path_prefix keeps the documents whose path starts with it. When reranked, a top rerank_score below
+    DOCS_LOW_RERANK gets a note: the corpus may hold nothing on the question (a hint; the results are unchanged)."""
     if not query or not query.strip():
         return {"success": False, "error": "query is required"}
     start = time.monotonic()
@@ -2053,7 +2054,7 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
     sem_results = [] if sem_error else sem_result.get("results", [])
     stats = {"elapsed_sec": 0.0, "candidates": len(fts_results) + len(sem_results), "returned": 0}
 
-    results = []
+    results, reranked = [], False
     if fts_results or sem_results:
         same = {}
         try:
@@ -2072,6 +2073,7 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
                 # The pool lists the keyword hits first, so unranked it is not a fair order: deliver the fused one.
                 results = _docs_pool(query, fts_results, sem_results, limit, rerank=False, same=same)
                 degraded.append(f"reranker failed ({problem}): results are in fused keyword + vector order")
+            reranked = not problem
 
     used = 0
     for r in results:
@@ -2092,6 +2094,10 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
         response["degraded"] = degraded
     notes = [filter_note] if filter_note else []
     filtered = doc_type or source or path_prefix is not None
+    if reranked and results and results[0].get("rerank_score") is not None and results[0]["rerank_score"] < DOCS_LOW_RERANK:
+        notes.append(f"Low confidence: the best rerank_score is {results[0]['rerank_score']:.2f} (below {DOCS_LOW_RERANK:g}), "
+                     f"so the corpus{' part searched' if filtered else ''} may hold nothing on this; consider the web. "
+                     "The results are unchanged.")
     if not fts_error and fts_result.get("phrase_rows") == 0:
         notes.append(f"No chunk{' that passes the filters' if filtered else ''} holds every quoted phrase: "
                      "the results match its words separately.")
