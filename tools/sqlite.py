@@ -933,10 +933,11 @@ async def _docs_prefix_unknown(conn, norm: str, sep: str) -> str:
             break
     name = parts[-1] if parts else ""
     if name:
-        rows = await _docs_all(conn, "SELECT DISTINCT substr(path, 1, instr(lower(path), lower(?)) + ?) FROM documents "
-                                     "WHERE path LIKE ? ESCAPE '^' LIMIT 200",
-                               (f"{sep}{name}{sep}", len(name) + 1, "%" + _docs_like(f"{sep}{name}{sep}") + "%"))
-        elsewhere = sorted({r[0] for r in rows if r[0] and r[0].lower().endswith(f"{sep}{name.lower()}{sep}")}, key=str.lower)
+        # A separator put in front of path lets a top-level folder of that name match too.
+        rows = await _docs_all(conn, "SELECT DISTINCT substr(path, 1, instr(lower(? || path), lower(?)) + ?) FROM documents "
+                                     "WHERE (? || path) LIKE ? ESCAPE '^' LIMIT 200",
+                               (sep, f"{sep}{name}{sep}", len(name), sep, "%" + _docs_like(f"{sep}{name}{sep}") + "%"))
+        elsewhere = sorted({r[0] for r in rows if r[0] and (sep + r[0]).lower().endswith(f"{sep}{name.lower()}{sep}")}, key=str.lower)
         if elsewhere:
             message += f" Folders named '{name}' elsewhere: {', '.join(elsewhere[:10])}."
     return message
