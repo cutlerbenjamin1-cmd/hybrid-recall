@@ -8,6 +8,7 @@ import json
 import time
 import os
 import re
+import math
 import hashlib
 import heapq
 import sqlite3
@@ -2230,6 +2231,30 @@ SQLITE_COMMANDS = ("catalog", "exec", "list_databases", "open_database", "health
                    "docs_semantic_search", "docs_hybrid", "docs_full", "docs_context", "docs_search_in_doc", "docs_stats")
 
 
+_NUMBER_PARAMS = {"limit": int, "threshold": float, "before": int, "after": int, "chunk_id": int, "chunk_idx": int,
+                  "max_chunks": int, "offset": int, "rerank_top_n": int}
+
+
+def _number_params(params) -> tuple:
+    """(params, error): numeric options of the docs_* commands sent as text ("5") as numbers; other values are left
+    as they are."""
+    if not isinstance(params, dict):
+        return params, ""
+    fixed = dict(params)
+    for key, kind in _NUMBER_PARAMS.items():
+        value = fixed.get(key)
+        if not isinstance(value, str):
+            continue
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return params, f"params {key} must be a number, not {value!r}."
+        if not math.isfinite(number) or (kind is int and number != int(number)):
+            return params, f"params {key} must be a {'whole ' if kind is int else ''}number, not {value!r}."
+        fixed[key] = kind(number)
+    return fixed, ""
+
+
 def _docs_exact_unused(params, response: dict) -> dict:
     """Says in the note that params exact was not used: only docs_search checks literal phrases."""
     if params and params.get("exact") and isinstance(response, dict) and response.get("success"):
@@ -2270,6 +2295,12 @@ async def sqlite(command: str,
             "write": write,
         },
     )
+
+    # Not for exec and the other generic commands: their params are SQL bind values.
+    if command.startswith("docs_"):
+        params, problem = _number_params(params)
+        if problem:
+            return {"success": False, "error": problem}
 
     # ============================================================
     # SPECIALIZED COMMANDS - Route BEFORE sqlite_file resolution
