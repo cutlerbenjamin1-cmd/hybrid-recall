@@ -619,7 +619,7 @@ async def main():
         log("The memory and retrieve tools need the memory daemon: run scripts/start_memory first.")
 
     capabilities = server.get_capabilities(NotificationOptions(), {})
-    init = InitializationOptions(server_name="hybrid-recall", server_version="0.3.0", capabilities=capabilities)
+    init = InitializationOptions(server_name="hybrid-recall", server_version="0.4.0", capabilities=capabilities)
 
     log("Starting stdio server...")
     async with stdio_server() as (read_stream, write_stream):

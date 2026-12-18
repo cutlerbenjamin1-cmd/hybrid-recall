@@ -114,6 +114,7 @@ config (see `example_config.json`). The important ones:
 | `DOCS_DB_PATH` | `./data/docs.db` | docs corpus DB |
 | `DOCS_VECTOR_DIR` | `./data/docs_vectors` | docs vector store |
 | `SQLITE_READ_ONLY` | off | `1` opens every database read-only and refuses `write=true` |
+| `DOCS_LOW_RERANK` | `0.5` | reranked `docs_hybrid`: a best score below this adds a low-confidence note |
 | `DOCS_SOURCE_DIR` | `./corpus` | folder that `ingest_docs.py` indexes |
 
 To run the models on a different machine, point `EMBED_SERVER_URL` /
@@ -149,6 +150,29 @@ To run the models on a different machine, point `EMBED_SERVER_URL` /
   word come first, and a `note` says so.
 - **When a part fails** (no embedding server, no reranker), `docs_hybrid` still
   answers from what is left and names the failed part in a `degraded` field.
+- **Folders**: every docs search takes `path_prefix` and then searches only the
+  documents whose path starts with it, written as paths appear in results
+  (`notes/2024`; `/` or `\`, any case). It is a plain string prefix: end it with
+  a slash to stop at a folder name. A prefix that no path has is an error that
+  lists the folders where the paths stop matching.
+- **Literal phrases**: stemming lets `"filter_complex"` match "filtered
+  complex". With `exact: true`, `docs_search` keeps only chunks that hold every
+  quoted phrase as written (any case, whole words, any spacing, in the text or
+  the heading path; a query without quotes is one phrase) and reports
+  `literal_matches` next to `total_matches`. It reads the first 10,000 chunks
+  that match by stem (`DOCS_EXACT_SCAN`); past that the count ends in `+` and
+  the results come in index order.
+- **Counts and batches**: `docs_search` with `limit: 0` returns only
+  `total_matches` and the best match's path. `terms` (a list of up to 50, no
+  `sql`) returns one row per term with its count and top path, so checking
+  which of many names the corpus holds takes one call. `exact` and the filters
+  apply to both.
+- **Low confidence**: when `docs_hybrid` reranks and the best `rerank_score`
+  is below 0.5 (`DOCS_LOW_RERANK`), a `note` says the corpus may hold nothing
+  on the question. It is a hint: the results are unchanged, and off-topic
+  look-alikes can score higher. 0.5 suits bge-reranker-v2-m3 (on a labelled
+  set it flagged 13 of 21 questions the corpus could not answer and none of
+  the 33 it could); another reranker needs its own value.
 - **Results** carry `chunk_id` and `chunk_idx`, so `docs_context` can open the
   chunks around a hit. `docs_hybrid` also says which search found each result
   (`found_by`) and gives its `similarity` (when the vector search found it) and
@@ -180,6 +204,12 @@ start the reranker (`scripts/start_reranker`) and pass `rerank=true` on a call,
 or set `RERANK_BY_DEFAULT=1` to make it the default.
 If you have the VRAM, do: on our labelled set it put clearly more of the answering
 text at the top of the results (see [`benchmark.md`](benchmark.md)).
+
+## Upgrading from 0.3
+
+Nothing has to be rebuilt. With reranking on, `docs_hybrid` can now add a
+"Low confidence" sentence to its `note`; set `DOCS_LOW_RERANK=-1000` to turn it
+off. Results without the new options are unchanged.
 
 ## Upgrading from 0.2
 
