@@ -632,6 +632,7 @@ DOCS_RERANK_POOL = 30  # chunks sent to the reranker by one hybrid search
 DOCS_POOL_KEYWORD_SHARE = 2 / 3  # of that pool: 20 from the keyword list, 10 from the vector list
 DOCS_FILTER_CACHE_SIZE = 8
 DOCS_COUNT_MAX = 10_000  # the matches of a keyword search are counted up to here
+DOCS_LIST_FOLDERS = 40  # folder names an unknown path_prefix error lists
 DOCS_HIDDEN_FILE = "hidden_rows.npy"  # in DOCS_VECTOR_DIR: vector rows kept out of search results; a .json beside it says what they are
 # Two hybrid candidates from different documents are one result when their vectors are this close and the shorter
 # text shares this much of its wording (runs of four words) with the other ...
@@ -658,6 +659,7 @@ _docs_term_counts_hard: dict = {}
 _docs_chunk_total = (0.0, 0)
 _docs_doc_counts = (0.0, {})
 _docs_filter_rows: dict = {}
+_docs_prefixes: dict = {}  # path_prefix lookups, the path separator and chunk counts, read again every ten minutes
 _docs_hidden = None  # (mask over vector rows, the hidden rows) once read; False when there is no usable hide-list
 _docs_store_lock = None  # made on first use, inside the running event loop
 
@@ -757,6 +759,7 @@ async def _docs_close() -> None:
         _docs_store.pool.shutdown(wait=False)
     _docs_store, _docs_store_checked, _docs_hidden, _docs_store_lock = None, False, None, None
     _docs_filter_rows.clear()
+    _docs_prefixes.clear()
 
 
 async def _docs_vector_store():
@@ -838,7 +841,9 @@ async def _docs_all(conn, sql: str, params) -> list:
     return await cursor.fetchall()
 
 
-def _docs_filters(doc_type, source, alias: str = "d") -> tuple:
+def _docs_filters(doc_type, source, alias: str = "d", paths: tuple = ()) -> tuple:
+    """(SQL condition on a documents row, params). paths = stored path prefixes (_docs_path_prefixes), any of them;
+    each is a range on the path index."""
     sql, params = "", []
     if doc_type:
         sql += f" AND {alias}.doc_type = ?"
@@ -846,22 +851,133 @@ def _docs_filters(doc_type, source, alias: str = "d") -> tuple:
     if source:
         sql += f" AND {alias}.source = ?"
         params.append(source)
+    if paths:
+        sql += " AND (" + " OR ".join(f"({alias}.path >= ? AND {alias}.path < ?)" for _ in paths) + ")"
+        for prefix in paths:
+            params += [prefix, _docs_prefix_end(prefix)]
     return sql, params
 
 
-async def _docs_filter_is_most(conn, doc_type, source) -> bool:
+def _docs_prefix_end(prefix: str) -> str:
+    """The first text after every text that starts with prefix, in SQLite's binary order (code point order)."""
+    last = ord(prefix[-1]) + 1
+    return prefix[:-1] + chr(0xE000 if 0xD800 <= last <= 0xDFFF else min(last, 0x10FFFF))
+
+
+def _docs_normal_prefix(prefix, sep: str) -> str:
+    """A path prefix as the index stores paths: folders split by sep (either slash is read as one), no leading ./ or
+    separator."""
+    text = re.sub(r"[\\/]+", lambda _: sep, str(prefix).strip())
+    while text.startswith("." + sep):
+        text = text[2:]
+    return text.lstrip(sep)
+
+
+def _docs_like(text: str) -> str:
+    """A LIKE pattern (ESCAPE '^') for text, any case: SQLite's LIKE folds ASCII letters only, so other characters
+    match any one character and are checked afterwards."""
+    return "".join("^" + ch if ch in "%_^" else ch if ord(ch) < 128 else "_" for ch in text)
+
+
+def _docs_prefix_cache() -> dict:
+    if time.monotonic() - _docs_prefixes.get("at", 0.0) > 600:
+        _docs_prefixes.clear()
+        _docs_prefixes["at"] = time.monotonic()
+    return _docs_prefixes
+
+
+async def _docs_path_sep(conn) -> str:
+    """The folder separator of the stored paths. The index keeps each path as the system that built it writes paths
+    (\\ on Windows, / elsewhere); an index with no folders gets this system's."""
+    cache = _docs_prefix_cache()
+    if "sep" not in cache:
+        slash, backslash = (await _docs_all(conn, "SELECT EXISTS (SELECT 1 FROM documents WHERE instr(path, '/') > 0), "
+                                                  "EXISTS (SELECT 1 FROM documents WHERE instr(path, '\\') > 0)", ()))[0]
+        cache["sep"] = "/" if slash and not backslash else "\\" if backslash and not slash else os.sep
+    return cache["sep"]
+
+
+async def _docs_path_prefixes(conn, prefix) -> tuple:
+    """(the stored spellings of a path prefix, error): case is ignored and / is \\. A prefix no document path starts
+    with is an error that says where the paths stop matching."""
+    sep = await _docs_path_sep(conn)
+    norm = _docs_normal_prefix(prefix, sep)
+    if not norm:
+        return (), "path_prefix is empty: give a folder such as 'docs/guides' or 'notes\\2024'."
+    cache = _docs_prefix_cache()
+    key = ("prefix", norm.lower())
+    if key not in cache:
+        rows = await _docs_all(conn, "SELECT DISTINCT substr(path, 1, ?) FROM documents WHERE path LIKE ? ESCAPE '^'",
+                               (len(norm), _docs_like(norm) + "%"))
+        found = tuple(sorted(r[0] for r in rows if r[0].lower() == norm.lower()))
+        cache[key] = (found, "" if found else await _docs_prefix_unknown(conn, norm, sep))
+    return cache[key]
+
+
+async def _docs_prefix_unknown(conn, norm: str, sep: str) -> str:
+    """Error for a path prefix that no document has: the folders inside the deepest part that does exist, and folders
+    of the last part's name elsewhere."""
+    parts = [p for p in norm.split(sep) if p]
+    message = f"No document path starts with '{norm}' (path_prefix; case is ignored, / and \\ are the same)."
+    for depth in range(len(parts) - 1, -1, -1):
+        parent = sep.join(parts[:depth]) + (sep if depth else "")
+        rows = await _docs_all(conn, "SELECT DISTINCT substr(path, ?, instr(substr(path, ?), ?)) FROM documents "
+                                     "WHERE path LIKE ? ESCAPE '^' AND instr(substr(path, ?), ?) > 0",
+                               (len(parent) + 1, len(parent) + 1, sep, _docs_like(parent) + "%", len(parent) + 1, sep))
+        folders = sorted({r[0] for r in rows if r[0]}, key=str.lower)
+        if folders:
+            shown = ", ".join(folders[:DOCS_LIST_FOLDERS]) + (f", ... ({len(folders)} in all)" if len(folders) > DOCS_LIST_FOLDERS else "")
+            message += f" Folders in '{parent or 'the top level'}': {shown}."
+            break
+    name = parts[-1] if parts else ""
+    if name:
+        rows = await _docs_all(conn, "SELECT DISTINCT substr(path, 1, instr(lower(path), lower(?)) + ?) FROM documents "
+                                     "WHERE path LIKE ? ESCAPE '^' LIMIT 200",
+                               (f"{sep}{name}{sep}", len(name) + 1, "%" + _docs_like(f"{sep}{name}{sep}") + "%"))
+        elsewhere = sorted({r[0] for r in rows if r[0] and r[0].lower().endswith(f"{sep}{name.lower()}{sep}")}, key=str.lower)
+        if elsewhere:
+            message += f" Folders named '{name}' elsewhere: {', '.join(elsewhere[:10])}."
+    return message
+
+
+async def _docs_filter_chunks(conn, doc_type, source, paths: tuple = ()) -> int:
+    """Chunks of the documents that pass the filters."""
+    if not paths:
+        counts = await _docs_document_counts(conn)
+        return sum(chunks for (s, t), (_, chunks) in counts.items() if (not source or s == source) and (not doc_type or t == doc_type))
+    cache = _docs_prefix_cache()
+    key = ("chunks", doc_type, source, paths)
+    if key not in cache:
+        where, params = _docs_filters(doc_type, source, "d", paths)
+        cache[key] = (await _docs_all(conn, f"SELECT COALESCE(SUM(chunk_count), 0) FROM documents d WHERE 1 = 1{where}", params))[0][0]
+    return cache[key]
+
+
+async def _docs_filter_setup(doc_type, source, path_prefix) -> tuple:
+    """(stored path prefixes, error, note) for the docs_* filters source, doc_type and path_prefix."""
+    error, note = await _docs_filter_problem(doc_type, source)
+    if error or path_prefix is None or not DOCS_DB_PATH.exists():
+        return (), error, note
+    conn = await _docs_db()
+    paths, error = await _docs_path_prefixes(conn, path_prefix)
+    if not error and not note and (doc_type or source) and not await _docs_filter_chunks(conn, doc_type, source, paths):
+        kinds = " and ".join(f"{name} '{value}'" for name, value in (("source", source), ("doc_type", doc_type)) if value)
+        note = f"No document under '{' or '.join(paths)}' has {kinds}."
+    return paths, error, note
+
+
+async def _docs_filter_is_most(conn, doc_type, source, paths: tuple = ()) -> bool:
     """True when the documents that pass the filters hold more than half of all chunks."""
     counts = await _docs_document_counts(conn)
-    kept = sum(chunks for (s, t), (_, chunks) in counts.items() if (not source or s == source) and (not doc_type or t == doc_type))
-    return kept * 2 > sum(chunks for _, chunks in counts.values())
+    return await _docs_filter_chunks(conn, doc_type, source, paths) * 2 > sum(chunks for _, chunks in counts.values())
 
 
-async def _docs_filter_clause(conn, doc_type, source) -> tuple:
+async def _docs_filter_clause(conn, doc_type, source, paths: tuple = ()) -> tuple:
     """(SQL condition on a chunks_fts rowid, params) for the filters: the chunk belongs to a passing document. SQLite
     builds the set behind it for every statement, so a filter that keeps most of the corpus is put the other way round:
     not a chunk of the other documents."""
-    where, params = _docs_filters(doc_type, source)
-    if await _docs_filter_is_most(conn, doc_type, source):
+    where, params = _docs_filters(doc_type, source, "d", paths)
+    if await _docs_filter_is_most(conn, doc_type, source, paths):
         return (" AND +rowid NOT IN (SELECT c.id FROM documents d CROSS JOIN chunks c ON c.doc_id = d.id "
                 f"WHERE NOT COALESCE(1 = 1{where}, 0))"), params
     return f" AND +rowid IN (SELECT c.id FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE 1 = 1{where})", params
@@ -997,9 +1113,10 @@ async def _docs_match_parts(query: str, rare_phrases: bool = False) -> tuple:
     return phrases, keep
 
 
-async def _docs_keyword_rows(conn, match: str, doc_type, source, want: int, ranked: bool = True) -> list:
+async def _docs_keyword_rows(conn, match: str, doc_type, source, want: int, ranked: bool = True,
+                             paths: tuple = ()) -> list:
     """The first `want` chunks that match, best first; unranked: in index order, without a score."""
-    clause, params = await _docs_filter_clause(conn, doc_type, source) if doc_type or source else ("", [])
+    clause, params = await _docs_filter_clause(conn, doc_type, source, paths) if doc_type or source or paths else ("", [])
     if not ranked:
         inner = f"SELECT rowid, NULL AS score FROM chunks_fts WHERE chunks_fts MATCH ?{clause} ORDER BY rowid LIMIT ?"
     elif not clause:
@@ -1057,9 +1174,9 @@ async def _docs_show_phrases(conn, results: list, texts: dict, phrases: list) ->
         item["content"] = "..." + text[begin:end] + ("..." if end < len(text) else "")
 
 
-async def _docs_count_matches(conn, match: str, doc_type, source):
+async def _docs_count_matches(conn, match: str, doc_type, source, paths: tuple = ()):
     """Chunks matching a keyword query, counted up to DOCS_COUNT_MAX ('10000+' beyond that)."""
-    clause, params = await _docs_filter_clause(conn, doc_type, source) if doc_type or source else ("", [])
+    clause, params = await _docs_filter_clause(conn, doc_type, source, paths) if doc_type or source or paths else ("", [])
     found = (await _docs_all(conn, f"SELECT COUNT(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ?{clause} LIMIT ?)",
                              [match, *params, DOCS_COUNT_MAX + 1]))[0][0]
     return found if found <= DOCS_COUNT_MAX else f"{DOCS_COUNT_MAX}+"
@@ -1067,13 +1184,13 @@ async def _docs_count_matches(conn, match: str, doc_type, source):
 
 async def _docs_search(query: str, doc_type: str | None = None, source: str | None = None, limit: int = 10,
                        escape: bool = True, full_content: bool = False, count_matches: bool = False,
-                       require_phrases: bool = False, include_hidden: bool = False) -> dict:
+                       require_phrases: bool = False, include_hidden: bool = False, path_prefix: str | None = None) -> dict:
     """Keyword search over the docs corpus; chunks with identical text are returned once. Chunks that hold every
     "quoted phrase" come first, then the word matches; with require_phrases only those chunks are returned.
     count_matches adds total_matches: the chunks that match, before identical texts are merged. Chunks on the
     hide-list are left out unless include_hidden is set; `hidden` says how many of them would have been in the
     results. A preview is cut from the start of the chunk, or from just before a required phrase that lies further in
-    (it then opens with "...")."""
+    (it then opens with "..."). path_prefix keeps the documents whose path starts with it."""
     if not DOCS_DB_PATH.exists():
         return {"success": False, "error": f"{DOCS_DB_PATH.name} not found. Run scripts/ingest_docs.py to create it."}
     if not query or not query.strip():
@@ -1081,9 +1198,10 @@ async def _docs_search(query: str, doc_type: str | None = None, source: str | No
     limit = min(max(1, limit), 50)
     try:
         conn = await _docs_db()
-        error, filter_note = await _docs_filter_problem(doc_type, source)
+        paths, error, filter_note = await _docs_filter_setup(doc_type, source, path_prefix)
         if error:
             return {"success": False, "error": error}
+        filtered = bool(doc_type or source or paths)
         hidden = None if include_hidden else await _docs_hidden_rows()
         required, words = await _docs_match_parts(query, rare_phrases=not require_phrases) if escape else ([], [])
         match = _docs_match_join(required, words) if escape else query
@@ -1094,7 +1212,7 @@ async def _docs_search(query: str, doc_type: str | None = None, source: str | No
             want *= 2  # room for the rows that get left out: a second, deeper query costs as much as the first
         if phrases and not require_phrases:
             # Preferred, not required: the chunks that hold the phrases lead, the matches of the words alone follow.
-            first = await _docs_keyword_rows(conn, match, doc_type, source, want) if match else None
+            first = await _docs_keyword_rows(conn, match, doc_type, source, want, paths=paths) if match else None
             match = await _docs_match_expression(query.replace('"', " "))
         elif required and require_phrases:
             cap = max(int(DOCS_MAX_TERM_SHARE * await _docs_total_chunks(conn)), DOCS_MIN_TERM_CAP)
@@ -1112,11 +1230,12 @@ async def _docs_search(query: str, doc_type: str | None = None, source: str | No
                 # Ranking every chunk that holds so common a phrase takes seconds (a rarer one would bound the work): the
                 # chunks that also hold one of the other words are ranked, the rest follow in index order.
                 match = " AND ".join(required)
-                lead = await _docs_keyword_rows(conn, f"{match} AND ({' OR '.join(words)})", doc_type, source, want) if words else []
+                lead = await _docs_keyword_rows(conn, f"{match} AND ({' OR '.join(words)})", doc_type, source, want,
+                                                paths=paths) if words else []
             else:
                 common = []
         while match or first:
-            rows = await _docs_keyword_rows(conn, match, doc_type, source, want, ranked=not common) if match else []
+            rows = await _docs_keyword_rows(conn, match, doc_type, source, want, ranked=not common, paths=paths) if match else []
             total = len(rows) if len(rows) < want else None  # fewer than asked for: these are all the matches
             results, seen, left_out, texts = [], set(), 0, {}
             for row in (first or []) + lead + rows:
@@ -1145,12 +1264,16 @@ async def _docs_search(query: str, doc_type: str | None = None, source: str | No
         total_docs = (await _docs_all(conn, "SELECT COUNT(*) FROM documents", ()))[0][0]
         response = {"success": True, "query": query, "results": results, "count": len(results)}
         if count_matches:
-            response["total_matches"] = total if total is not None else await _docs_count_matches(conn, match, doc_type, source)
+            response["total_matches"] = total if total is not None else await _docs_count_matches(conn, match, doc_type, source,
+                                                                                                paths)
         if left_out:
             response["hidden"] = left_out
+        filters = {"doc_type": doc_type, "source": source} if filtered else None
+        if paths:
+            filters["path_prefix"] = paths[0] if len(paths) == 1 else list(paths)
         response.update({
             "total_docs": total_docs,
-            "filters": {"doc_type": doc_type, "source": source} if doc_type or source else None,
+            "filters": filters,
             "_hint": "For full document, use sqlite(command='docs_full', sql='path/from/result'). Do NOT use fs(read).",
         })
         notes = [filter_note] if filter_note else []
@@ -1159,7 +1282,7 @@ async def _docs_search(query: str, doc_type: str | None = None, source: str | No
         elif phrases and require_phrases:
             response["required_phrases"] = [p[1:-1] for p in phrases]
             if not results and not left_out:
-                notes.append(f"No chunk{' that passes the filters' if doc_type or source else ''} holds every quoted "
+                notes.append(f"No chunk{' that passes the filters' if filtered else ''} holds every quoted "
                              "phrase. Quotes make a phrase required: drop them to match the words separately.")
         if escape and _docs_unpaired_quote(query):
             notes.append("A double quote that does not close a phrase was ignored: its words are matched separately.")
@@ -1511,27 +1634,28 @@ def _docs_keep_rows(key, value) -> None:
     _docs_filter_rows[key] = value
 
 
-async def _docs_rows_passing(conn, doc_type, source, hidden=None) -> tuple:
+async def _docs_rows_passing(conn, doc_type, source, hidden=None, paths: tuple = ()) -> tuple:
     """(sorted vector rows of the chunks that pass the filters, None), or (None, sorted rows to leave out) when the
     filters keep most of the corpus: then only the rows that no passing chunk holds are read, not millions. The rows
     of the hide-list, when one is given, are left out either way."""
-    found = _docs_filter_rows.get((doc_type, source))
+    filters = (doc_type, source, paths) if paths else (doc_type, source)
+    found = _docs_filter_rows.get(filters)
     if found is None:
-        where, params = _docs_filters(doc_type, source)
-        if await _docs_filter_is_most(conn, doc_type, source):
+        where, params = _docs_filters(doc_type, source, "d", paths)
+        if await _docs_filter_is_most(conn, doc_type, source, paths):
             # CROSS JOIN keeps the documents as the outer loop: led by the vector_row index, SQLite reads every chunk.
             others = await _docs_all(conn, "SELECT DISTINCT c.vector_row FROM documents d CROSS JOIN chunks c ON c.doc_id = d.id "
                                            f"WHERE c.vector_row IS NOT NULL AND NOT COALESCE(1 = 1{where}, 0) AND NOT EXISTS ("
                                            "SELECT 1 FROM chunks c2 JOIN documents d2 ON d2.id = c2.doc_id WHERE c2.vector_row = "
-                                           f"c.vector_row{_docs_filters(doc_type, source, 'd2')[0]})", params * 2)
+                                           f"c.vector_row{_docs_filters(doc_type, source, 'd2', paths)[0]})", params * 2)
             found = (False, np.sort(np.fromiter((r[0] for r in others), dtype=np.int64, count=len(others))))
         else:
             rows = await _docs_all(conn, "SELECT DISTINCT c.vector_row FROM chunks c JOIN documents d ON d.id = c.doc_id "
                                          f"WHERE c.vector_row IS NOT NULL{where}", params)
             found = (True, np.sort(np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))))
-        _docs_keep_rows((doc_type, source), found)
+        _docs_keep_rows(filters, found)
     if hidden is not None:
-        key = (doc_type, source, "shown")
+        key = (*filters, "shown")
         if key not in _docs_filter_rows:
             passing, rows = found
             if passing:
@@ -1545,9 +1669,9 @@ async def _docs_rows_passing(conn, doc_type, source, hidden=None) -> tuple:
     return (rows, None) if passing else (None, rows)
 
 
-async def _docs_chunks_of_rows(conn, rows: list, doc_type, source) -> dict:
+async def _docs_chunks_of_rows(conn, rows: list, doc_type, source, paths: tuple = ()) -> dict:
     """vector row -> its first chunk that passes the filters."""
-    where, params = _docs_filters(doc_type, source)
+    where, params = _docs_filters(doc_type, source, "d", paths)
     marks = ",".join("?" * len(rows))
     found = await _docs_all(conn, f"SELECT {_DOCS_COLUMNS} FROM chunks c JOIN documents d ON d.id = c.doc_id "
                                   f"WHERE c.vector_row IN ({marks}){where} ORDER BY c.id", [*rows, *params])
@@ -1559,9 +1683,9 @@ async def _docs_chunks_of_rows(conn, rows: list, doc_type, source) -> dict:
 
 async def _docs_semantic_search(query: str, limit: int = 10, threshold: float = SEMANTIC_THRESHOLD, doc_type: str | None = None,
                                 source: str | None = None, rebuild: bool = False, full_content: bool = False,
-                                include_hidden: bool = False) -> dict:
+                                include_hidden: bool = False, path_prefix: str | None = None) -> dict:
     """Vector search over the docs corpus: sign-bit shortlist in RAM, exact cosine on the float16 vectors. Chunks on
-    the hide-list are left out unless include_hidden is set."""
+    the hide-list are left out unless include_hidden is set. path_prefix keeps the documents whose path starts with it."""
     global _docs_store, _docs_store_checked, _docs_hidden
     if not DOCS_DB_PATH.exists():
         return {"success": False, "error": f"{DOCS_DB_PATH.name} not found. Run scripts/ingest_docs.py first."}
@@ -1580,21 +1704,21 @@ async def _docs_semantic_search(query: str, limit: int = 10, threshold: float = 
         store = await _docs_vector_store()
         if store is None:
             return {"success": False, "error": f"No vector store in {DOCS_VECTOR_DIR}. Run scripts/ingest_docs.py."}
-        error, filter_note = await _docs_filter_problem(doc_type, source)
+        paths, error, filter_note = await _docs_filter_setup(doc_type, source, path_prefix)
         if error:
             return {"success": False, "error": error}
         query_vec = await embed_query_async(query)
         conn = await _docs_db()
         hidden = None if include_hidden else await _docs_hidden_rows()
-        if doc_type or source:
-            subset, skip = await _docs_rows_passing(conn, doc_type, source, hidden)
+        if doc_type or source or paths:
+            subset, skip = await _docs_rows_passing(conn, doc_type, source, hidden, paths)
         else:
             subset, skip = None, hidden[1] if hidden is not None else None
         rows, sims = await asyncio.to_thread(store.search, query_vec, limit * 2 + 10, subset, DOCS_SHORTLIST, skip)
         best = float(sims[0]) if len(sims) else None
         keep = sims >= threshold
         rows, sims = rows[keep].tolist(), sims[keep].tolist()
-        chunks = await _docs_chunks_of_rows(conn, rows, doc_type, source) if rows else {}
+        chunks = await _docs_chunks_of_rows(conn, rows, doc_type, source, paths) if rows else {}
         results = []
         for row_id, sim in zip(rows, sims):
             if row_id in chunks and len(results) < limit:
@@ -1777,17 +1901,19 @@ def _docs_arm_error(result) -> str:
 
 async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: str | None = None, limit: int = 10,
                               threshold: float = DOCS_SEMANTIC_THRESHOLD, rerank: bool = False,
-                              rerank_top_n: int = DOCS_RERANK_POOL, include_hidden: bool = False) -> dict:
+                              rerank_top_n: int = DOCS_RERANK_POOL, include_hidden: bool = False,
+                              path_prefix: str | None = None) -> dict:
     """Keyword + vector search delivered as whole chunks up to DOCS_HYBRID_CHAR_BUDGET characters and short previews
     after that. rerank=True sends rerank_top_n chunks to the cross-encoder; without it the list is in RRF order. A part
     that fails is named in `degraded`. Chunks that hold a "quoted phrase" lead the keyword list; nothing is left out
     for lacking it. Chunks on the hide-list are left out unless include_hidden is set. Each result says which search
-    found it (found_by) and carries its similarity when the vector search found it, its rerank_score when reranked."""
+    found it (found_by) and carries its similarity when the vector search found it, its rerank_score when reranked.
+    path_prefix keeps the documents whose path starts with it."""
     if not query or not query.strip():
         return {"success": False, "error": "query is required"}
     start = time.monotonic()
     try:
-        error, filter_note = await _docs_filter_problem(doc_type, source)
+        _, error, filter_note = await _docs_filter_setup(doc_type, source, path_prefix)
     except Exception:
         error, filter_note = "", ""  # the two searches below say what is wrong with the index
     if error:
@@ -1795,9 +1921,9 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
     depth = min(50, max(limit * 2, rerank_top_n if rerank else 0))
     fts_result, sem_result = await asyncio.gather(
         _docs_search(query=query, doc_type=doc_type, source=source, limit=depth, full_content=True,
-                     include_hidden=include_hidden),
+                     include_hidden=include_hidden, path_prefix=path_prefix),
         _docs_semantic_search(query=query, doc_type=doc_type, source=source, limit=depth, threshold=threshold,
-                              full_content=True, include_hidden=include_hidden),
+                              full_content=True, include_hidden=include_hidden, path_prefix=path_prefix),
         return_exceptions=True,
     )
     fts_error, sem_error = _docs_arm_error(fts_result), _docs_arm_error(sem_result)
@@ -1850,8 +1976,9 @@ async def _docs_hybrid_search(query: str, doc_type: str | None = None, source: s
     if degraded:
         response["degraded"] = degraded
     notes = [filter_note] if filter_note else []
+    filtered = doc_type or source or path_prefix is not None
     if not fts_error and fts_result.get("phrase_rows") == 0:
-        notes.append(f"No chunk{' that passes the filters' if doc_type or source else ''} holds every quoted phrase: "
+        notes.append(f"No chunk{' that passes the filters' if filtered else ''} holds every quoted phrase: "
                      "the results match its words separately.")
     if _docs_unpaired_quote(query):
         notes.append("A double quote that does not close a phrase was ignored: its words are matched separately.")
@@ -2029,7 +2156,8 @@ async def sqlite(command: str,
             limit=params.get("limit", 10) if params else 10,
             count_matches=True,
             require_phrases=True,
-            include_hidden=bool(params.get("include_hidden")) if params else False
+            include_hidden=bool(params.get("include_hidden")) if params else False,
+            path_prefix=params.get("path_prefix") if params else None
         )
 
     if command == "docs_semantic_search":
@@ -2040,7 +2168,8 @@ async def sqlite(command: str,
             doc_type=params.get("doc_type") if params else None,
             source=params.get("source") if params else None,
             rebuild=params.get("rebuild", False) if params else False,
-            include_hidden=bool(params.get("include_hidden")) if params else False
+            include_hidden=bool(params.get("include_hidden")) if params else False,
+            path_prefix=params.get("path_prefix") if params else None
         )
 
     if command == "docs_hybrid":
@@ -2053,7 +2182,8 @@ async def sqlite(command: str,
             threshold=params.get("threshold", DOCS_SEMANTIC_THRESHOLD) if params else DOCS_SEMANTIC_THRESHOLD,
             rerank=params.get("rerank", RERANK_BY_DEFAULT) if params else RERANK_BY_DEFAULT,
             rerank_top_n=params.get("rerank_top_n", DOCS_RERANK_POOL) if params else DOCS_RERANK_POOL,
-            include_hidden=bool(params.get("include_hidden")) if params else False
+            include_hidden=bool(params.get("include_hidden")) if params else False,
+            path_prefix=params.get("path_prefix") if params else None
         )
 
     if command == "docs_stats":
