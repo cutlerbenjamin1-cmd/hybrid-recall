@@ -70,7 +70,7 @@ _RP.cancel = _safe_cancel
 from tools.sqlite import sqlite
 from tools.retrieval import retrieve
 from tools.memory import ops
-from tools.config import RERANK_BY_DEFAULT
+from tools.config import RERANK_BY_DEFAULT, DOCS_LOW_RERANK, DOCS_EXACT_SCAN, DOCS_BATCH_MAX
 
 _RERANK_DEFAULT = "true" if RERANK_BY_DEFAULT else "false"
 
@@ -399,16 +399,17 @@ _TOOL_REGISTRY.register(
     func=sqlite,
     description=(
         "SQLite database operations + document-corpus search. Commands: catalog, exec, list_databases, open_database, health_check, docs_search, docs_semantic_search, docs_hybrid, docs_full, docs_context, docs_search_in_doc, docs_stats. "
-        "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. A \"quoted phrase\" is required: only chunks with those words in that order (matched by word stem) come back, none if no chunk has it. Returns total_matches (matching chunks, counted up to 10000). A required phrase found in over 10% of all chunks (\"of the\") is not ranked: chunks that also hold another query word come first, the rest in index order with score null (a note says so). A long chunk is shown as a 1,000-character preview: from its start, or from just before the required phrase when that lies further in (it then opens with '...'). "
+        "**docs_search**: FTS5 keyword search over the ingested docs corpus. Use for exact terms, API names, phrases. A \"quoted phrase\" is required: only chunks with those words in that order (matched by word stem) come back, none if no chunk has it. Returns total_matches (matching chunks, counted up to 10000). A required phrase found in over 10% of all chunks (\"of the\") is not ranked: chunks that also hold another query word come first, the rest in index order with score null (a note says so). A long chunk is shown as a 1,000-character preview: from its start, or from just before the required phrase when that lies further in (it then opens with '...'). Options: exact (literal phrase), limit 0 (counts only), terms (a batch). "
         "**docs_semantic_search**: Embedding similarity search over docs. Use for general queries. "
         "**docs_hybrid**: *PREFER THIS* Run both keyword + semantic with RRF fusion. Best recall. With params {rerank: true} and a running reranker, the best 30 candidates are reordered by the cross-encoder. "
         f"rerank defaults to {_RERANK_DEFAULT} on this server. "
+        f"When reranked, a best rerank_score below {DOCS_LOW_RERANK:g} adds a 'Low confidence' note: the corpus may hold nothing on it (a hint; off-topic look-alikes can score up to about 3). "
         "Chunks holding a \"quoted phrase\" are preferred, not required. A 'degraded' field names any part that failed (vector search, reranker) and what the results rest on instead. Each result says which search found it (found_by) with its similarity when the vector search found it and its rerank_score when reranked; the same text found in several documents is one result, with the other paths in also_in. "
         "**docs_full**: Retrieve complete document by exact path. Use sql param with path from search results. Wildcard % optional for fuzzy match. "
         "**docs_context**: Expand around a chunk - params: {chunk_id, before, after}. "
         "**docs_search_in_doc**: Hybrid search within a specific document - params: {query, limit, threshold}. sql=path. Returns chunk positions. "
         "**docs_stats**: Documents and chunks per source and doc_type (no params). "
-        "All docs search commands: query via 'sql' param. docs_* filters: {doc_type, source, limit, threshold, rerank, include_hidden}. An unknown source or doc_type is an error that lists the valid ones. Search results carry chunk_id and chunk_idx (for docs_context). Chunks on an optional hide-list are left out unless include_hidden is true. "
+        "All docs search commands: query via 'sql' param, filters and options in params (see its description). Search results carry chunk_id and chunk_idx (for docs_context). Chunks on an optional hide-list are left out unless include_hidden is true. "
         "docs_* results are pre-chunked - do NOT use file reads; run more searches or use docs_context/docs_full instead."
     ),
     input_schema={
@@ -417,7 +418,14 @@ _TOOL_REGISTRY.register(
             "command": {"type": "string", "enum": ["exec", "catalog", "list_databases", "open_database", "health_check", "docs_search", "docs_semantic_search", "docs_hybrid", "docs_full", "docs_context", "docs_search_in_doc", "docs_stats"]},
             "sqlite_file": {"type": "string", "description": "Database path: absolute or relative (resolved under ./data/). Ignored for docs_* commands."},
             "sql": {"type": "string", "description": "SQL query, or search query for docs_search"},
-            "params": {"type": "object", "description": "Query params or search filters: {doc_type, source, limit, threshold, rerank, include_hidden}"},
+            "params": {"type": "object", "description": (
+                "Search filters and options. docs_*: doc_type, source, path_prefix, limit, threshold, rerank, include_hidden; an unknown source or doc_type is an error that lists the valid ones. "
+                "path_prefix keeps documents whose path starts with it, as paths appear in results (docs/guides, notes\\2024; / or \\, any case); a prefix no path has is an error that lists the folders where it stops matching. "
+                f"docs_search also: exact: true keeps only chunks that hold every quoted phrase as written (any case, whole words, in the text or heading path; a query without quotes is one phrase) and adds literal_matches; it checks the first {DOCS_EXACT_SCAN:,} stem matches, beyond that literal_matches ends in '+' (a lower bound) and results are in index order. "
+                "limit: 0 returns only total_matches and the top match's path and source. "
+                f"terms: a list of up to {DOCS_BATCH_MAX} terms (no sql) returns one row per term with total_matches and top_path; a term without quotes is one phrase; exact and filters apply. "
+                "Other commands: the params named in the description."
+            )},
             "write": {"type": "boolean"}
         },
         "required": ["command"]
