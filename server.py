@@ -340,7 +340,7 @@ async def memory_unified(
     elif action == "get":
         if not key:
             return {"success": False, "error": "key required for get action"}
-        return await ops.mem_get(key=key, offset=offset, max_chars=max_chars)
+        return await ops.mem_get(key=key, offset=offset, max_chars=max_chars, response_chars=OUTPUT_MAX_CHARS)
     elif action == "delete":
         if not key:
             return {"success": False, "error": "key required for delete action"}
@@ -535,7 +535,7 @@ _TOOL_REGISTRY.register(
             },
             "limit": {"type": "number", "description": "Max results for search/list. Default: 10."},
             "offset": {"type": "number", "description": "For get: starting char offset into stored text. Use with _next_offset from prior response to page through large entries."},
-            "max_chars": {"type": "number", "description": "For get: max chars to return from offset. 0 = all remaining. Response includes _total_chars and _next_offset if more data exists."},
+            "max_chars": {"type": "number", "description": "For get: max chars to return from offset. 0 = all that fits one reply (about 14K). Response includes _total_chars, and _next_offset if more data exists."},
             "sort_by": {
                 "type": "string",
                 "enum": ["date", "key"],

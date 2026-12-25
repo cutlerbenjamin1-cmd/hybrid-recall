@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
@@ -748,11 +749,32 @@ async def mem_edit(
         return _make_result(False, "mem_edit", error=str(e), key=key)
 
 
+_GET_FIELDS_CHARS = 600  # mem_get's own fields and note, around text and meta
+
+
+def _fit_json(text: str, budget: int) -> str:
+    """The longest start of text whose JSON form is at most budget chars."""
+    def size(end):
+        return len(json.dumps(text[:end], ensure_ascii=False))
+
+    if size(len(text)) <= budget:
+        return text
+    low, high = 1, max(1, min(len(text), budget))  # escaping only makes text longer
+    while low < high:
+        middle = (low + high + 1) // 2
+        if size(middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
 async def mem_get(
     key: str,
     offset: int = 0,
     max_chars: int = 0,
     timeout_seconds: Optional[float] = DEFAULT_TIMEOUT_SECONDS,
+    response_chars: int = 0,
 ) -> Dict[str, Any]:
     """
     Retrieve a vector memory entry by key, with optional character-range paging.
@@ -762,13 +784,16 @@ async def mem_get(
         offset: Starting character offset into the stored text (default 0)
         max_chars: Maximum characters to return (0 = all remaining from offset)
         timeout_seconds: Operation timeout (None = no timeout)
+        response_chars: Size limit for the whole reply as JSON (0 = none). The MCP tool passes the
+            server's output cap; a text cut for it comes with a _note.
 
     Returns on success:
         {
             "success": True, "operation": "mem_get", "key": str,
             "text": str, "meta": Optional[Dict],
             "_total_chars": int, "_offset": int, "_returned_chars": int,
-            "_next_offset": Optional[int]  # present only if more data exists
+            "_next_offset": Optional[int],  # present only if more data exists
+            "_note": Optional[str]  # present only if response_chars cut the text
         }
     """
     if not isinstance(key, str) or not key.strip():
@@ -798,12 +823,6 @@ async def mem_get(
             full_text = ""
         total = len(full_text)
 
-        # Safe budget that won't trigger server.py _truncate_output 15KB cap.
-        # Reserves ~3KB for meta dict + envelope + pagination markers.
-        # For ASCII, 12000 chars = 12000 bytes. For unicode, byte clamp below shrinks further.
-        DEFAULT_CHUNK_CHARS = 12000
-        SAFE_TEXT_BYTES = 12000
-
         try:
             start = max(0, int(offset or 0))
         except (TypeError, ValueError):
@@ -816,21 +835,13 @@ async def mem_get(
         except (TypeError, ValueError):
             requested_max = 0
 
-        if requested_max > 0:
-            end = min(total, start + requested_max)
-        else:
-            end = min(total, start + DEFAULT_CHUNK_CHARS)
-        sliced = full_text[start:end]
-
-        # Byte-aware clamp: if UTF-8 expansion pushes past budget, shrink proportionally.
-        # Handles CJK text, emoji, etc. where 1 char = multiple bytes.
-        if sliced:
-            chunk_bytes = len(sliced.encode("utf-8"))
-            if chunk_bytes > SAFE_TEXT_BYTES:
-                ratio = SAFE_TEXT_BYTES / chunk_bytes
-                new_len = max(1, int(len(sliced) * ratio * 0.95))  # 5% safety margin
-                end = start + new_len
-                sliced = full_text[start:end]
+        sliced = full_text[start:start + requested_max] if requested_max > 0 else full_text[start:]
+        meta = get_resp.get("meta")
+        wanted = len(sliced)
+        if response_chars > 0 and sliced:
+            around = len(json.dumps({"key": key, "meta": meta}, ensure_ascii=False, default=str)) + _GET_FIELDS_CHARS
+            sliced = _fit_json(sliced, response_chars - around)
+        end = start + len(sliced)
 
         extras = {
             "_total_chars": total,
@@ -839,12 +850,17 @@ async def mem_get(
         }
         if end < total:
             extras["_next_offset"] = end
+        if len(sliced) < wanted:
+            extras["_note"] = (
+                f"Only part of the entry fits one reply: this is {start}-{end} of {total} chars, read on with offset={end}. "
+                "Never store this part under the same key, the rest would be lost; edit, append and prepend change an entry in place."
+            )
 
         return _make_result(
             True, "mem_get",
             key=key,
             text=sliced,
-            meta=get_resp.get("meta"),
+            meta=meta,
             **extras,
         )
 
